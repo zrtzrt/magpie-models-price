@@ -58,7 +58,7 @@ jobs:
             const pkg = require("./package.json");
             if (pkg.main !== "index.js") { console.error("main must point at the host part"); process.exit(1); }
             if (!(pkg.files || []).includes("index.js")) { console.error("index.js must be in files"); process.exit(1); }
-            if (!(pkg.files || []).includes("page-worker.js")) { console.error("page-worker.js must be in files: without it the build runs on magpie's shared plugin thread"); process.exit(1); }
+            if (!(pkg.files || []).includes("page-worker.js")) { console.error("page-worker.js must be in files: without it the build runs on the shared plugin thread"); process.exit(1); }
           '
 
   publish-npm:

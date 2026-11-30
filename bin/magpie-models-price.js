@@ -139,7 +139,9 @@ async function runWatch(args) {
 
 function runList() {
   console.log('\n🔍 正在扫描 Magpie 活跃模型与 models.dev 数据库...\n');
-  const report = matcher.scanAll();
+  // One-off command, not the host thread: fold the log once so models that
+  // appear only in the call history are listed too.
+  const report = matcher.scanAll({ readUsage: true });
   const unpriced = report.filter((r) => r.isUnpriced);
   const priced = report.filter((r) => !r.isUnpriced);
   const offPeak = matcher.checkOffPeakStatus();
@@ -176,7 +178,7 @@ function runMode(args) {
 
 function runMatchPublic(args) {
   const dry = args.includes('--dry-run');
-  const report = matcher.scanAll();
+  const report = matcher.scanAll({ readUsage: true });
   const unpriced = report.filter((r) => r.isUnpriced && r.matched);
   if (!unpriced.length) {
     console.log('当前没有需要同步的未定价模型。');

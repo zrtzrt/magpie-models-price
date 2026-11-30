@@ -118,7 +118,9 @@ const server = http.createServer((req, res) => {
   }
   if (pathname === '/api/status' && req.method === 'GET') {
     try {
-      const report = matcher.scanAll();
+      // The optional web console is a one-off request handler, not the plugin
+      // host: fold the log once so the list matches what the CLI shows.
+      const report = matcher.scanAll({ readUsage: true });
       const unpriced = report.filter(r => r.isUnpriced);
       const priced = report.filter(r => !r.isUnpriced);
       const matchable = unpriced.filter(r => r.matched !== null);

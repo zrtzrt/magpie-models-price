@@ -163,8 +163,10 @@ function requestBuild(force) {
     // would have. This path is the fallback, not the normal one.
     try {
       const pageData = require('./page-data');
-      const models = pageData.writePageData(SELF_ROOT, { pageDir: PAGE_DIR, force: !!force });
+      // Usage first: its fold collects observedModels, so the build does not
+      // read usage.jsonl a second time.
       const usage = pageData.writeUsageData(SELF_ROOT, { pageDir: PAGE_DIR });
+      const models = pageData.writePageData(SELF_ROOT, { pageDir: PAGE_DIR, force: !!force });
       finishBuild({ id: id, ok: !!models.ok && !!usage.ok, error: models.error || usage.error || '',
         models: { ok: !!models.ok, count: models.models || 0, generated: !!models.generated, error: models.error || '' },
         usage: { ok: !!usage.ok, requests: usage.requests || 0, generated: !!usage.generated, error: usage.error || '' } });

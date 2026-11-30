@@ -80,7 +80,18 @@ function writePageData(packageDir, opts = {}) {
       }
     }
 
-    const report = matcher.scanAll();
+    // observedModels is the map the usage fold has already built: passing it
+    // in is what keeps a rebuild from parsing usage.jsonl a second time
+    // (yetone, merge note on magpie-community/plugins#1576). Null before the
+    // first fold, which then costs one read — the CLI's sync, or a host's
+    // very first build if it happens before writeUsageData.
+    const folded = usageState && usageState.acc ? usageState.acc.observedModels : null;
+    const report = matcher.scanAll({
+      observedModels: folded,
+      // CLI sync with no fold in this process: fold the log once here, as
+      // before. The host always folds first, so its rebuilds never land here.
+      readUsage: !folded
+    });
     // No usage here: it changes on every call, and the page loads it from
     // usage-data.js (writeUsageData). A model list that carried a usage
     // snapshot was stale by the next request and dragged a full log parse
@@ -167,4 +178,9 @@ function writeUsageData(packageDir, opts = {}) {
     return { ok: false, file: target, requests: 0, generated: false, error: err.message };
   }
 }
-module.exports = { writePageData, writeUsageData, OUTPUT, USAGE_OUTPUT };
+// observedModels is the set the last fold collected, for callers that build
+// the model list before calling writeUsageData.
+function observedModels() {
+  return usageState && usageState.acc ? usageState.acc.observedModels : null;
+}
+module.exports = { writePageData, writeUsageData, observedModels, OUTPUT, USAGE_OUTPUT };

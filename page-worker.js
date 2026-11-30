@@ -20,21 +20,24 @@ parentPort.on('message', (msg) => {
   const started = Date.now();
   const out = { id: msg && msg.id, ok: true, error: '', models: null, usage: null, ms: 0 };
   try {
-    const models = pageData.writePageData(packageDir, { pageDir: pageDir, force: !!(msg && msg.force) });
-    out.models = {
-      ok: !!models.ok,
-      count: models.models || 0,
-      generated: !!models.generated,
-      error: models.error || ''
-    };
-    // Only the bytes appended since the last tick: the first call folds the
-    // whole log, and this thread is the one that may spend that time.
+    // Usage first: the fold reads the log once and collects the model names it
+    // mentions (observedModels), so the build below does not parse usage.jsonl
+    // again. Only the bytes appended since the last tick are read; the first
+    // call folds the whole log, and this thread is the one that may spend that
+    // time (yetone, merge note on magpie-community/plugins#1576).
     const usage = pageData.writeUsageData(packageDir, { pageDir: pageDir });
     out.usage = {
       ok: !!usage.ok,
       requests: usage.requests || 0,
       generated: !!usage.generated,
       error: usage.error || ''
+    };
+    const models = pageData.writePageData(packageDir, { pageDir: pageDir, force: !!(msg && msg.force) });
+    out.models = {
+      ok: !!models.ok,
+      count: models.models || 0,
+      generated: !!models.generated,
+      error: models.error || ''
     };
     out.ok = !!models.ok && !!usage.ok;
     if (!out.ok) out.error = models.error || usage.error || 'build failed';

@@ -382,7 +382,7 @@ function isTestOrProbeRequest(r) {
   return false;
 }
 
-function getMagpieModels() {
+function getMagpieModels(opts) {
   const models = [];
   const seen = new Set();
   const providerDeclaredModels = new Set();
@@ -425,67 +425,42 @@ function getMagpieModels() {
     } catch {}
   }
 
-  // Also include models observed in usage.jsonl or recent sessions/calls (excluding routing groups)
-  if (fs.existsSync(USAGE_PATH)) {
-    try {
-      const content = fs.readFileSync(USAGE_PATH, 'utf8');
-      const lines = content.split('\n');
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        try {
-          const r = JSON.parse(line);
-          if (isTestOrProbeRequest(r)) continue;
-          const prov = r.provider;
-          const isGroupReq = r.req && (r.req.startsWith('group/') || r.req.startsWith('group:'));
-          const candidates = [
-            r.model,
-            r.served,
-            (!isGroupReq && r.req) ? (r.req.includes('/') ? r.req.split('/')[1] : r.req) : null
-          ];
-          for (const mId of candidates) {
-            if (
-              !mId ||
-              mId === 'probe' ||
-              mId === 'unknown' ||
-              mId === 'auto' ||
-              mId.startsWith('group/') ||
-              mId === 'never-stuck' ||
-              mId.includes('__') ||
-              mId.includes('search') ||
-              mId === 'find_tools' ||
-              mId === 'Tavily' ||
-              mId === 'web_fetch' ||
-              mId.endsWith('-model')
-            ) {
-              continue;
-            }
-            const full = prov + '/' + mId;
-            // Exclude routing group names that are not actually declared provider models
-            if (routingGroupIds.has(mId) && !providerDeclaredModels.has(full)) {
-              continue;
-            }
-            if (!seen.has(full)) {
-              seen.add(full);
-              const pInfo = classifications[prov] || { kind: 'subscription', name: prov };
-              models.push({
-                provider: prov,
-                providerName: pInfo.name,
-                providerIcon: pInfo.icon || null,
-                providerKind: pInfo.kind,
-                id: mId,
-                fullName: full,
-                name: mId,
-                free: false,
-                listPrice: null,
-                enabled: true,
-                providerOff: false,
-                modelOn: true
-              });
-            }
-          }
-        } catch {}
-      }
-    } catch {}
+  // Also include models observed in the call history (excluding routing
+  // groups). The names come from the usage fold, not from a second parse of
+  // usage.jsonl: opts.observedModels is the accumulator's map, built while the
+  // worker folded the log it had to read anyway. Without it (the CLI's sync,
+  // a one-off script) the log is folded once here — never on the host thread,
+  // where a rebuild re-parsed 72.8 MB / 170k lines every time (yetone, merge
+  // note on magpie-community/plugins#1576).
+  const observed = (opts && opts.observedModels && typeof opts.observedModels === 'object')
+    ? opts.observedModels
+    : ((opts && opts.readUsage) ? (getUsageData().observedModels || {}) : {});
+  for (const [full, entry] of Object.entries(observed)) {
+    if (!entry || !entry.provider || !entry.id) continue;
+    const prov = entry.provider;
+    const mId = entry.id;
+    // Exclude routing group names that are not actually declared provider models
+    if (routingGroupIds.has(mId) && !providerDeclaredModels.has(full)) {
+      continue;
+    }
+    if (!seen.has(full)) {
+      seen.add(full);
+      const pInfo = classifications[prov] || { kind: 'subscription', name: prov };
+      models.push({
+        provider: prov,
+        providerName: pInfo.name,
+        providerIcon: pInfo.icon || null,
+        providerKind: pInfo.kind,
+        id: mId,
+        fullName: full,
+        name: mId,
+        free: false,
+        listPrice: null,
+        enabled: true,
+        providerOff: false,
+        modelOn: true
+      });
+    }
   }
 
   // Only models the user's providers actually declare, or that appear in their
@@ -526,8 +501,32 @@ function newUsageAcc() {
   return {
     channelUsage: {},
     bareUsage: {},
+    // observedModels is every real model name the log mentions, as
+    // { 'provider/model': { provider, id } }. getMagpieModels used to re-read
+    // and re-parse the whole log just to learn this set, on every rebuild, in
+    // the shared plugin process (72.8 MB / 170k lines: 150-250 ms of each
+    // ~0.4 s rebuild and ~520 MB RSS on the first one — yetone, merge note on
+    // magpie-community/plugins#1576). The fold already visits every line, so it
+    // collects the set here once; a rebuild only reads this map.
+    observedModels: {},
     totalSummary: { requests: 0, inputTokens: 0, outputTokens: 0, cacheRead: 0, totalTokens: 0 }
   };
+}
+
+// isUsableModelName answers whether a model id found in a usage record names a
+// real model rather than a probe, a routing group or a tool. One list, used
+// both by the fold when it collects observedModels and by getMagpieModels when
+// it turns that collection into rows: two copies would drift and the page
+// would grow rows for the very names the list exists to keep out.
+function isUsableModelName(mId) {
+  if (!mId || typeof mId !== 'string') return false;
+  if (mId === 'probe' || mId === 'unknown' || mId === 'auto' || mId === 'never-stuck') return false;
+  if (mId.startsWith('group/')) return false;
+  if (mId.includes('__')) return false;
+  if (mId.includes('search')) return false;
+  if (mId === 'find_tools' || mId === 'Tavily' || mId === 'web_fetch') return false;
+  if (mId.endsWith('-model')) return false;
+  return true;
 }
 
 // foldUsageRecord counts one line of usage.jsonl, the way magpie counts it
@@ -552,6 +551,22 @@ function foldUsageRecord(acc, r) {
   };
 
   const isGroupReq = r.req && (r.req.startsWith('group/') || r.req.startsWith('group:'));
+  // Collect the model names this call mentions, once per line, here. A probe,
+  // a tool call and a failed request still count in the totals (magpie counts
+  // them too) but name no model the page should grow a row for: that is the
+  // same filter getMagpieModels applied while re-reading the file.
+  if (!isTestOrProbeRequest(r)) {
+    const candidates = [
+      r.model,
+      r.served,
+      (!isGroupReq && r.req) ? (r.req.includes('/') ? r.req.split('/')[1] : r.req) : null
+    ];
+    for (const mId of candidates) {
+      if (!isUsableModelName(mId)) continue;
+      const key = r.provider + '/' + mId;
+      if (!acc.observedModels[key]) acc.observedModels[key] = { provider: r.provider, id: mId };
+    }
+  }
   const actualModel = (r.served && r.served !== 'auto') ? r.served : (r.model !== 'auto' ? r.model : null);
   const bare = actualModel || (!isGroupReq && r.req ? (r.req.includes('/') ? r.req.split('/')[1] : r.req) : null);
   const inT = r.in || 0;
@@ -863,7 +878,17 @@ function scanAll(opts) {
   const bareUsage = usage ? usage.bareUsage || {} : null;
 
   const catalog = loadCatalog();
-  const allModels = getMagpieModels();
+  // opts.observedModels is the usage fold's map (page-worker has it in hand);
+  // an accumulator passed as opts.usage carries the same map. Neither present:
+  // the list is built from the providers alone, and reading usage.jsonl is
+  // opt-in (opts.readUsage) for the one-off CLI commands.
+  const observedModels = (opts && opts.observedModels && typeof opts.observedModels === 'object')
+    ? opts.observedModels
+    : (usage ? usage.observedModels || {} : null);
+  const allModels = getMagpieModels({
+    observedModels: observedModels,
+    readUsage: !!(opts && opts.readUsage)
+  });
   const statuses = getPricingStatus(allModels);
 
   const report = [];

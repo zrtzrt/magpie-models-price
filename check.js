@@ -1271,7 +1271,12 @@ console.log('20. 测试宿主线程不被构建阻塞（PR #1576 第四轮评审
   );
   // 在一个自带 providers-state.json 的临时 HOME 里跑，结果与跑测试的机器无关：
   // 真实 HOME 有 372 个模型，CI 的 HOME 一个也没有，拿它当断言就是环境依赖。
-  fs.writeFileSync(path.join(configDir, 'providers-state.json'), JSON.stringify({
+  // providers-state.json lives in the cache dir, not the config dir: writing
+  // it to the wrong one left scanAll with no providers at all, and the old
+  // assertion only passed because scanAll used to harvest model names from
+  // usage.jsonl — the very parse this test exists to forbid.
+  fs.mkdirSync(path.join(home, '.cache', 'magpie'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.cache', 'magpie', 'providers-state.json'), JSON.stringify({
     providers: { providers: [{ id: 'openai', name: 'OpenAI', models: [{ id: 'gpt-5', name: 'GPT-5' }] }] }
   }));
   const scanProbe = JSON.parse(execFileSync(process.execPath, ['-e', [
@@ -1292,6 +1297,56 @@ console.log('20. 测试宿主线程不被构建阻塞（PR #1576 第四轮评审
 
   fs.rmSync(home, { recursive: true, force: true });
   console.log('   ✓ 加载 ' + Math.round(probeOut.loadMs) + 'ms、tick ' + Math.round(probeOut.tickMs) + 'ms，超龄文件不重建，scanAll 不读日志');
+}
+
+// 21. 重建模型清单不能重读整份调用日志：模型名必须来自 usage 折叠结果
+console.log('21. 测试模型清单复用 usage 折叠结果（PR #1576 合并后跟进）...');
+{
+  const os = require('os');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-price-observed-'));
+  const configDir = path.join(home, '.config/magpie');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(path.join(configDir, 'providers-state.json'), JSON.stringify({
+    version: 1,
+    providers: { providers: [
+      { id: 'workbuddy', name: 'WorkBuddy', billingKind: 'plan', models: [{ id: 'deepseek-v4.1-flash' }] }
+    ] }
+  }));
+  // A model that exists ONLY in the call log, never in providers-state.json:
+  // the page must still grow a row for it. If a rebuild re-reads the log while
+  // the log is gone, this row disappears — that is the failure the guard sees.
+  const usageLines = [
+    { t: '2026-11-20T00:00:00Z', provider: 'legacy-api', model: 'legacy-llm', req: 'legacy-api/legacy-llm', in: 100, out: 20, status: 200 },
+    { t: '2026-11-20T00:00:01Z', provider: 'workbuddy', model: 'deepseek-v4.1-flash', req: 'workbuddy/deepseek-v4.1-flash', in: 10, out: 2, status: 200 }
+  ].map((r) => JSON.stringify(r)).join('\n') + '\n';
+  fs.writeFileSync(path.join(configDir, 'usage.jsonl'), usageLines);
+  const usagePath = path.join(configDir, 'usage.jsonl');
+
+  const out = JSON.parse(execFileSync(process.execPath, ['-e', [
+    'const fs = require("fs");',
+    'const path = require("path");',
+    'const m = require(' + JSON.stringify(path.join(__dirname, 'matcher.js')) + ');',
+    'const acc = m.getUsageData();',
+    'const observed = acc.observedModels || {};',
+    // Prove the fold saw the log-only model …
+    'const seenInFold = !!observed["legacy-api/legacy-llm"];',
+    // … then take the log away. A rebuild that reads the file again cannot
+    // find the model; one that uses the fold still can.
+    'fs.unlinkSync(process.env.MP_USAGE);',
+    'const fromFold = m.getMagpieModels({ observedModels: observed }).map((x) => x.fullName);',
+    'const fromFile = m.getMagpieModels().map((x) => x.fullName);',
+    'process.stdout.write(JSON.stringify({ seenInFold, fromFold, fromFile }));'
+  ].join('\n')], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: '', XDG_CACHE_HOME: '', MP_USAGE: usagePath },
+    encoding: 'utf8'
+  }).trim().split('\n').pop());
+  assert.strictEqual(out.seenInFold, true, '折叠时应收集到只出现在调用日志里的模型名');
+  assert.ok(out.fromFold.includes('legacy-api/legacy-llm'), '重建必须用折叠结果；日志已删除仍应有该模型，实际 ' + JSON.stringify(out.fromFold));
+  assert.ok(out.fromFold.includes('workbuddy/deepseek-v4.1-flash'), '渠道声明的模型也必须在清单里');
+  assert.ok(!out.fromFile.includes('legacy-api/legacy-llm'), '反向验证：没有折叠结果时日志已删，读文件必然找不到该模型（守卫本身有效）');
+
+  fs.rmSync(home, { recursive: true, force: true });
+  console.log('   ✓ 模型名来自 usage 折叠结果，重建不再重读整份日志');
 }
 
 // 16. 服务只绑回环、CORS 只回显本地来源、静态文件不越出 public/

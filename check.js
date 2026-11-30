@@ -925,16 +925,41 @@ console.log('19. 测试宿主部分（自动应用保存 / 生成模型列表 / 
   fs.mkdirSync(pageDir, { recursive: true });
   // The host runs in the plugin host process; this runs the same module in a
   // child so it reads the temp home, exactly as the host reads the user's.
+  // The build is on a worker thread now (PR #1576 fourth review), so a tick
+  // returns before the list is written: the probe waits for the build it asked
+  // for, then reads the status the host published.
   const script = [
     'const host = require(' + JSON.stringify(path.join(__dirname, 'index.js')) + ');',
-    'const status = host.__host.tick();',
-    "process.stdout.write(JSON.stringify({ status, files: host.__host.STATUS_FILE }));"
+    'const t0 = process.hrtime.bigint();',
+    'const pending = host({}, {});',
+    'const loadMs = Number(process.hrtime.bigint() - t0) / 1e6;',
+    'pending.then(async () => {',
+    '  await host.__host.settle();',
+    '  const status = host.__host.tick();',
+    '  await host.__host.settle();',
+    '  const raw = require("fs").readFileSync(host.__host.STATUS_FILE, "utf8");',
+    '  const sandbox = { window: {} };',
+    '  require("node:vm").runInNewContext(raw, sandbox);',
+    '  const published = sandbox.window.__MAGPIE_PRICE_STATUS__;',
+    '  process.stdout.write(JSON.stringify({ status, published, loadMs, files: host.__host.STATUS_FILE }));',
+    '  host.__host.stop();',
+    '});'
   ].join('\n');
   const out = execFileSync(process.execPath, ['-e', script], {
     env: { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: '', XDG_CACHE_HOME: '', MAGPIE_MODELS_PRICE_PAGE_DIR: pageDir },
     stdio: ['ignore', 'pipe', 'pipe']
   }).toString();
   const parsed = JSON.parse(out);
+  // magpie awaits the plugin function at load and runs every plugin on one
+  // shared thread: the catalog scan and the first fold of the log are on a
+  // worker now, so the factory must come back without doing either. The
+  // review measured 1376-1950 ms for load + first tick before this.
+  assert.ok(
+    parsed.loadMs < 100,
+    '插件函数必须立即返回，构建不能跑在 magpie 等待的加载里：实际 ' + Math.round(parsed.loadMs) + 'ms'
+  );
+  assert.ok(parsed.published.models && parsed.published.models.ok, '构建完成后必须把模型清单的结论写进状态文件：' + JSON.stringify(parsed.published.models));
+  assert.ok(parsed.published.models.count > 0, '状态文件里的模型数必须来自刚完成的构建，不能是 0：' + JSON.stringify(parsed.published.models));
   assert.ok(parsed.status && parsed.status.applies.length === 1, '宿主应看到这一个待应用的保存');
   assert.strictEqual(parsed.status.applies[0].applied, true, '宿主应把它应用掉：' + JSON.stringify(parsed.status.applies[0]));
   assert.ok(parsed.status.applies[0].prices >= 1, '宿主应至少写入 1 条价格');
@@ -973,6 +998,18 @@ console.log('19. 测试宿主部分（自动应用保存 / 生成模型列表 / 
   assert.strictEqual(usageValue.totalSummary.requests, 3, '三个请求应各算一次，被转交的那次不算');
   assert.strictEqual(usageValue.unattributed, 1, '未标模型名的调用应落进未归属桶，而不是被丢掉');
   assert.strictEqual(usageValue.bareUsage.__unattributed__.requests, 1, '未归属桶必须能在按模型求和时被找到');
+  // 每个渠道自己的数字也在快照里：模型清单不再折叠日志（scanAll 不读 usage），
+  // 页面子行显示的就是这一份。
+  assert.ok(
+    usageValue.channelUsage && usageValue.channelUsage['openai/gpt-5'],
+    '用量快照必须带每个渠道的调用数，否则页面子行没有数字可显示：' + JSON.stringify(Object.keys(usageValue.channelUsage || {}))
+  );
+  assert.strictEqual(usageValue.channelUsage['openai/gpt-5'].requests, 2, '该渠道两次成功调用，实际 ' + usageValue.channelUsage['openai/gpt-5'].requests);
+  const appSrc = fs.readFileSync(path.join(__dirname, 'page/app.js'), 'utf8');
+  assert.ok(
+    appSrc.includes('__MAGPIE_CHANNEL_USAGE__') && !/item\.usage\b/.test(appSrc),
+    '页面子行必须从快照读渠道用量，不能再读模型清单里的 item.usage'
+  );
 
   // A tick must not reparse the whole call log. magpie appends to usage.jsonl on
   // every gateway request and runs this host on its one shared thread, so a
@@ -1119,6 +1156,142 @@ console.log('19. 测试宿主部分（自动应用保存 / 生成模型列表 / 
 
   fs.rmSync(home, { recursive: true, force: true });
   console.log('   ✓ 宿主自动落盘、回读一致、状态可读、模型列表已生成、同一 token 不重复写、只答 config');
+}
+
+// 20. 宿主不能把构建做在自己的线程上：大日志 + 刚变过的输入，tick 也必须快
+console.log('20. 测试宿主线程不被构建阻塞（PR #1576 第四轮评审）...');
+{
+  const os = require('os');
+  const { execFileSync } = require('child_process');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-price-guard-'));
+  const configDir = path.join(home, '.config/magpie');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.writeFileSync(path.join(configDir, 'settings.json'), JSON.stringify({ theme: 'dark' }, null, 2));
+  fs.writeFileSync(path.join(configDir, 'plugins.json'), JSON.stringify({ plugins: [] }, null, 2));
+  // A log big enough that folding it on the host thread would be unmistakable.
+  const big = [];
+  for (let i = 0; i < 40000; i++) {
+    big.push(JSON.stringify({ t: '2026-11-27T00:00:00Z', provider: 'openai', model: 'gpt-5', served: 'gpt-5', req: 'openai/gpt-5', in: 100, out: 20, status: 200 }));
+  }
+  fs.writeFileSync(path.join(configDir, 'usage.jsonl'), big.join('\n') + '\n');
+  const pageDir = path.join(home, 'page');
+  fs.mkdirSync(pageDir, { recursive: true });
+
+  const probe = [
+    // The build must not run in this process. page-data is a module instance of
+    // its own inside the worker, so counting its calls here counts only the
+    // builds that happened on magpie's shared plugin thread — the thing the
+    // review measured at 0.8-1.9 s. A timing budget alone proved nothing: an
+    // empty providers-state made the scan so cheap that the test passed with
+    // the build back on the host thread.
+    'const pageData = require(' + JSON.stringify(path.join(__dirname, 'page-data.js')) + ');',
+    'let hostThreadBuilds = 0;',
+    'for (const fn of ["writePageData", "writeUsageData"]) {',
+    '  const original = pageData[fn];',
+    '  pageData[fn] = function (...args) { hostThreadBuilds++; return original.apply(this, args); };',
+    '}',
+    'const host = require(' + JSON.stringify(path.join(__dirname, 'index.js')) + ');',
+    'const fs = require("fs");',
+    'const path = require("path");',
+    'const pageDir = process.env.MP_PAGE_DIR;',
+    'const configDir = process.env.MP_CONFIG_DIR;',
+    'const t0 = process.hrtime.bigint();',
+    'const pending = host({}, {});',
+    'const loadMs = Number(process.hrtime.bigint() - t0) / 1e6;',
+    'pending.then(async () => {',
+    '  await host.__host.settle();',
+    '  // 触碰每一个输入文件：模型清单此时一定过期，tick 会被要求重建',
+    '  for (const f of ["settings.json", "plugins.json", "providers-state.json", "models.json"]) {',
+    '    const p = path.join(configDir, f);',
+    '    if (!fs.existsSync(p)) fs.writeFileSync(p, "{}");',
+    '    const now = new Date(Date.now() + 5000);',
+    '    fs.utimesSync(p, now, now);',
+    '  }',
+    '  const t1 = process.hrtime.bigint();',
+    '  host.__host.tick();',
+    '  const tickMs = Number(process.hrtime.bigint() - t1) / 1e6;',
+    '  await host.__host.settle();',
+    '  process.stdout.write(JSON.stringify({ loadMs, tickMs, hostThreadBuilds }));',
+    '  host.__host.stop();',
+    '});'
+  ].join('\n');
+  const probeOut = JSON.parse(execFileSync(process.execPath, ['-e', probe], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: '', XDG_CACHE_HOME: '', MAGPIE_MODELS_PRICE_PAGE_DIR: pageDir, MP_PAGE_DIR: pageDir, MP_CONFIG_DIR: configDir },
+    stdio: ['ignore', 'pipe', 'pipe']
+  }).toString());
+  // magpie 只有一个共享插件线程，且会在加载时 await 这个函数
+  assert.ok(
+    probeOut.loadMs < 100,
+    '插件函数不能做构建：加载耗时 ' + Math.round(probeOut.loadMs) + 'ms（评审实测 1376-1950ms 为旧行为）'
+  );
+  assert.strictEqual(
+    probeOut.hostThreadBuilds,
+    0,
+    '构建一次都不能跑在宿主进程里：worker 之外的调用会让 magpie 的共享插件线程等 0.8-1.9s，实际 ' + probeOut.hostThreadBuilds + ' 次'
+  );
+  assert.ok(
+    probeOut.tickMs < 100,
+    '输入刚变过时 tick 也不能在宿主线程上重建：' + Math.round(probeOut.tickMs) + 'ms（评审实测 819-1186ms 为旧行为）'
+  );
+
+  // 5 分钟不再是无条件重建的开关：文件比输入新就是最新的，无论它多久以前写的
+  const aged = JSON.parse(execFileSync(process.execPath, ['-e', [
+    'const p = require(' + JSON.stringify(path.join(__dirname, 'page-data.js')) + ');',
+    'const fs = require("fs");',
+    'const path = require("path");',
+    'const m = require(' + JSON.stringify(path.join(__dirname, 'matcher.js')) + ');',
+    'const first = p.writePageData(process.env.MP_PKG_DIR, { pageDir: process.env.MP_PAGE_DIR, force: true });',
+    'const target = path.join(process.env.MP_PAGE_DIR, p.OUTPUT);',
+    // 输入全部退到一小时前，清单退到半小时前：清单比每个输入都新，只是「老」。
+    'const inputs = [m.paths.providersState, m.paths.providersConfig, m.paths.settings, m.paths.models,',
+    '  path.join(process.env.MP_PKG_DIR, "page-data.js"), path.join(process.env.MP_PKG_DIR, "matcher.js"),',
+    '  path.join(process.env.MP_PKG_DIR, "package.json")].filter(Boolean);',
+    'const hourAgo = new Date(Date.now() - 60 * 60 * 1000);',
+    'for (const f of inputs) { if (fs.existsSync(f)) fs.utimesSync(f, hourAgo, hourAgo); }',
+    'const old = new Date(Date.now() - 30 * 60 * 1000);',
+    'fs.utimesSync(target, old, old);',
+    'const before = fs.statSync(target).mtimeMs;',
+    'const second = p.writePageData(process.env.MP_PKG_DIR, { pageDir: process.env.MP_PAGE_DIR, force: false });',
+    'const after = fs.statSync(target).mtimeMs;',
+    'process.stdout.write(JSON.stringify({ rows: first.models, secondGen: second.generated, unchanged: before === after }));'
+  ].join('\n')], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: '', XDG_CACHE_HOME: '', MP_PAGE_DIR: pageDir, MP_PKG_DIR: __dirname },
+    stdio: ['ignore', 'pipe', 'pipe']
+  }).toString());
+  assert.ok(aged.rows > 0, '首次应生成模型清单');
+  assert.strictEqual(aged.secondGen, false, '输入没变时不能重建：文件年龄不是重建的理由（5 分钟规则已删除）');
+  assert.strictEqual(aged.unchanged, true, '不重建就不能改写文件，mtime 必须保持原样');
+
+  // scanAll 自己不能再解析调用日志：那正是宿主线程上最贵的一步
+  const scanSrc = fs.readFileSync(path.join(__dirname, 'matcher.js'), 'utf8');
+  const scanBody = scanSrc.slice(scanSrc.indexOf('function scanAll'), scanSrc.indexOf('function applyPrice'));
+  assert.ok(
+    !/getUsageData\(/.test(scanBody),
+    'scanAll 不能调用 getUsageData：模型清单不需要折叠调用日志，页面从 usage-data.js 取'
+  );
+  // 在一个自带 providers-state.json 的临时 HOME 里跑，结果与跑测试的机器无关：
+  // 真实 HOME 有 372 个模型，CI 的 HOME 一个也没有，拿它当断言就是环境依赖。
+  fs.writeFileSync(path.join(configDir, 'providers-state.json'), JSON.stringify({
+    providers: { providers: [{ id: 'openai', name: 'OpenAI', models: [{ id: 'gpt-5', name: 'GPT-5' }] }] }
+  }));
+  const scanProbe = JSON.parse(execFileSync(process.execPath, ['-e', [
+    'const m = require(' + JSON.stringify(path.join(__dirname, 'matcher.js')) + ');',
+    'const rows = m.scanAll();',
+    'const withUsage = m.scanAll({ usage: m.getUsageData() });',
+    'const has = (row, key) => (row && Object.prototype.hasOwnProperty.call(row, key) ? "present" : "absent");',
+    'process.stdout.write(JSON.stringify({ rows: rows.length, usage: has(rows[0], "usage"),',
+    '  bare: has(rows[0], "bareUsage"), withUsage: withUsage[0] ? !!withUsage[0].usage : false }));'
+  ].join('\n')], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: '', XDG_CACHE_HOME: '' },
+    stdio: ['ignore', 'pipe', 'pipe']
+  }).toString());
+  assert.ok(scanProbe.rows > 0, 'scanAll 仍应返回模型清单，实际 ' + scanProbe.rows);
+  assert.strictEqual(scanProbe.usage, 'absent', '不传累加器时 scanAll 不能自己读日志，实际 ' + JSON.stringify(scanProbe.usage));
+  assert.strictEqual(scanProbe.bare, 'absent', '不传累加器时 scanAll 也不能带每模型用量');
+  assert.strictEqual(scanProbe.withUsage, true, '显式传入累加器时 scanAll 必须带上它给的用量');
+
+  fs.rmSync(home, { recursive: true, force: true });
+  console.log('   ✓ 加载 ' + Math.round(probeOut.loadMs) + 'ms、tick ' + Math.round(probeOut.tickMs) + 'ms，超龄文件不重建，scanAll 不读日志');
 }
 
 // 16. 服务只绑回环、CORS 只回显本地来源、静态文件不越出 public/

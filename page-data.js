@@ -57,10 +57,12 @@ function writePageData(packageDir, opts = {}) {
     if (!opts.force && fs.existsSync(target)) {
       const out = fs.statSync(target);
       const src = sourceMtime(packageDir);
-      // regenerating on every host reload costs ~0.7s; a file newer than every
-      // input and less than five minutes old is good enough. The page refreshes
-      // its usage live through usage:day, so only the model list needs this.
-      if (out.mtimeMs >= src && Date.now() - out.mtimeMs < 5 * 60 * 1000) {
+      // A file newer than every input it is built from is up to date, full
+      // stop. This used to also rebuild once the file was five minutes old,
+      // whether or not an input had changed: an unconditional 0.9 s catalog
+      // scan on magpie's shared plugin thread, for a list that was already
+      // correct (PR #1576 fourth review).
+      if (out.mtimeMs >= src) {
         // The count comes from this process's own last build. Reading the file
         // back to count its rows meant parsing an 840 KB script on every 2 s
         // tick, on the host thread every plugin shares.
@@ -145,6 +147,10 @@ function writeUsageData(packageDir, opts = {}) {
       generatedAt: new Date().toISOString(),
       totalSummary: u.totalSummary,
       bareUsage: u.bareUsage,
+      // The per-channel numbers live here too: the model list no longer folds
+      // the log at all (scanAll takes no usage), and the page draws each
+      // channel's own call count from this map.
+      channelUsage: u.channelUsage,
       unattributed: unattributed
     };
     const js =

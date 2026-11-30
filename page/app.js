@@ -667,6 +667,9 @@
       totalTokens: Number(t.totalTokens) || 0
     };
     window.__MAGPIE_BARE_USAGE__ = { ...(snapshot.bareUsage || {}) };
+    // 每个渠道自己的调用数也在这里：模型清单不再折叠调用日志（scanAll 不再
+    // 解析 usage.jsonl），子行显示的数字只能来自这份快照。
+    window.__MAGPIE_CHANNEL_USAGE__ = { ...(snapshot.channelUsage || {}) };
     window.__MAGPIE_USAGE_UNATTRIBUTED__ = Number(snapshot.unattributed) || 0;
     usagePeriod = "all";
     usageFromSnapshot = true;
@@ -1935,13 +1938,14 @@
           const rowRight = document.createElement("div");
           rowRight.className = "subrow-right";
 
-          if (item.usage && item.usage.requests > 0) {
+          const channelUsage = (window.__MAGPIE_CHANNEL_USAGE__ || {})[item.model];
+          if (channelUsage && channelUsage.requests > 0) {
             const subUsage = document.createElement("span");
             subUsage.className = "subrow-usage";
-            subUsage.title = `历史调用: ${formatNumber(item.usage.requests)} 次\n输入: ${formatTokens(item.usage.inputTokens)} Tokens\n输出: ${formatTokens(item.usage.outputTokens)} Tokens\n缓存: ${formatTokens(item.usage.cacheRead)} Tokens`;
-            const subLabel = item.usage.totalTokens > 0
-              ? `${formatTokens(item.usage.totalTokens)} (${formatNumber(item.usage.requests)}次)`
-              : `${formatNumber(item.usage.requests)}次`;
+            subUsage.title = `历史调用: ${formatNumber(channelUsage.requests)} 次\n输入: ${formatTokens(channelUsage.inputTokens)} Tokens\n输出: ${formatTokens(channelUsage.outputTokens)} Tokens\n缓存: ${formatTokens(channelUsage.cacheRead)} Tokens`;
+            const subLabel = channelUsage.totalTokens > 0
+              ? `${formatTokens(channelUsage.totalTokens)} (${formatNumber(channelUsage.requests)}次)`
+              : `${formatNumber(channelUsage.requests)}次`;
             subUsage.textContent = subLabel;
             rowRight.appendChild(subUsage);
           }

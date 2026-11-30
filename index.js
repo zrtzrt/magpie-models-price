@@ -8,17 +8,13 @@
 //
 // This module is that apply step, run by magpie itself: a plugin with a main
 // gets a host (internal/plugin/page.go: hosted = main or exports present), and
-// magpie starts it when the page is opened (pluginpage.go pageHost). It does two
-// things the page cannot, on a timer, and writes the result where the page can
-// read it with a <script src>:
+// magpie starts it when the page is opened (pluginpage.go pageHost).
 //
-//   - applies a save the page made (apply-options.js), writing only the keys
-//     that save changed into magpie's settings.json;
-//   - rebuilds page/models-data.js (page-data.js), the model list the page draws.
-//
-// Both write files, never plugins.json: magpie restarts the host on every
-// plugins.json change (plugin.SetOptions), so recording progress there would
-// restart the very host recording it.
+// What it does NOT do is build: the catalog scan (~0.4 s) and the first fold of
+// usage.jsonl (~0.5 s on a 72 MB log) run in page-worker.js, on a thread of
+// their own. magpie runs every plugin on one shared thread and awaits this
+// module's factory at load, so doing that work here stalled every other
+// plugin's request for 0.8-1.9 s (PR #1576 fourth review).
 //
 // No provider, no middleware: config() answers nothing, so magpie lists no
 // provider for this plugin.
@@ -27,7 +23,6 @@ const path = require('node:path');
 
 const matcher = require('./matcher');
 const applier = require('./apply-options');
-const pageData = require('./page-data');
 
 const SELF_ROOT = __dirname;
 // The page folder magpie actually serves. It is this package's own page/ when
@@ -50,8 +45,14 @@ const USAGE_FILE = path.join(PAGE_DIR, 'usage-data.js');
 const TICK_MS = Number(process.env.MAGPIE_MODELS_PRICE_TICK_MS) || 2000;
 
 let timer = null;
-let ticking = false;
 let lastSignature = '';
+let lastStatus = null;
+let lastTick = null;       // the last tick's own findings, without the build's
+let lastBuild = null;      // the last result the worker reported
+let buildInFlight = false;
+let worker = null;
+let workerBroken = false;
+const waiting = [];        // resolves handed out by settle()
 
 // writeIfChanged replaces a generated page script only when its content
 // differs: the page re-reads these files by <script src>, and a rewrite with
@@ -92,80 +93,119 @@ function modelsAge() {
   }
 }
 
-// refreshModels rebuilds the page's model list when it is missing or older
-// than the files it is built from. page-data.js decides that itself and writes
-// only when needed, so this can run on every tick.
-function refreshModels(force) {
+// settle resolves once no build is in flight: the tests ask for the finished
+// state, and a caller that wants it should not have to poll.
+function settle() {
+  if (!buildInFlight) return Promise.resolve(lastBuild);
+  return new Promise((resolve) => waiting.push(resolve));
+}
+
+function finishBuild(result) {
+  buildInFlight = false;
+  if (result) lastBuild = result;
+  // An idle worker must not hold the host process open, but a build in flight
+  // must: unref'ing both let the process exit with the build half done and the
+  // page's list never written.
+  if (worker && worker.unref) worker.unref();
+  for (const resolve of waiting.splice(0)) resolve(lastBuild);
+}
+
+// startWorker is the one place a thread is made. A host that cannot make one
+// (a runtime without worker_threads) builds on its own thread instead: slower,
+// and said so once in the log, rather than a page that never gets a list.
+function startWorker() {
+  if (worker || workerBroken) return worker;
   try {
-    const built = pageData.writePageData(SELF_ROOT, { pageDir: PAGE_DIR, force: !!force });
-    if (built && built.ok) return { ok: true, models: built.models, generated: !!built.generated };
-    return { ok: false, error: (built && built.error) || 'model list build failed' };
+    const { Worker } = require('node:worker_threads');
+    worker = new Worker(path.join(SELF_ROOT, 'page-worker.js'), {
+      workerData: { packageDir: SELF_ROOT, pageDir: PAGE_DIR }
+    });
+    worker.on('message', (msg) => {
+      if (!msg || msg.id !== seq) return;
+      lastBuild = msg;
+      finishBuild(msg);
+      // The page reads the model count and the call total from this file, so a
+      // finished build has to be published — and re-composed: the status the
+      // tick wrote was made before this build existed, and copying it back
+      // verbatim published "no models yet" over a list that had just landed.
+      if (lastTick) writeStatus(composeStatus(lastTick));
+    });
+    worker.on('error', (error) => {
+      console.error('[magpie-models-price] build worker: ' + error.message);
+      workerBroken = true;
+      worker = null;
+      finishBuild({ ok: false, error: error.message, models: null, usage: null });
+    });
+    worker.on('exit', () => {
+      worker = null;
+      if (buildInFlight) finishBuild({ ok: false, error: 'build worker exited', models: null, usage: null });
+    });
+    if (worker.unref) worker.unref();
   } catch (error) {
-    return { ok: false, error: error.message };
+    console.error('[magpie-models-price] no worker thread, building here: ' + error.message);
+    workerBroken = true;
+    worker = null;
+  }
+  return worker;
+}
+
+let seq = 0;
+
+// requestBuild asks for a rebuild, coalescing: a tick that arrives while one is
+// running is not a second build, it is the same list a moment later.
+function requestBuild(force) {
+  if (buildInFlight) return;
+  buildInFlight = true;
+  const id = ++seq;
+  const w = startWorker();
+  if (!w) {
+    // No thread to hand it to: build here, once, and record it as the worker
+    // would have. This path is the fallback, not the normal one.
+    try {
+      const pageData = require('./page-data');
+      const models = pageData.writePageData(SELF_ROOT, { pageDir: PAGE_DIR, force: !!force });
+      const usage = pageData.writeUsageData(SELF_ROOT, { pageDir: PAGE_DIR });
+      finishBuild({ id: id, ok: !!models.ok && !!usage.ok, error: models.error || usage.error || '',
+        models: { ok: !!models.ok, count: models.models || 0, generated: !!models.generated, error: models.error || '' },
+        usage: { ok: !!usage.ok, requests: usage.requests || 0, generated: !!usage.generated, error: usage.error || '' } });
+    } catch (error) {
+      finishBuild({ id: id, ok: false, error: error.message, models: null, usage: null });
+    }
+    return;
+  }
+  try {
+    // ref until the reply arrives: see finishBuild
+    if (w.ref) w.ref();
+    w.postMessage({ id: id, force: !!force });
+  } catch (error) {
+    finishBuild({ id: id, ok: false, error: error.message, models: null, usage: null });
   }
 }
 
-// refreshUsage rewrites the page's usage snapshot when this machine logged a
-// call since the last tick. page-data.js keeps the last one in memory and
-// compares the file's size and mtime, so a quiet machine reads nothing.
-function refreshUsage() {
-  try {
-    const built = pageData.writeUsageData(SELF_ROOT, { pageDir: PAGE_DIR });
-    if (built && built.ok) return { ok: true, requests: built.requests, generated: !!built.generated };
-    return { ok: false, error: (built && built.error) || 'usage snapshot failed' };
-  } catch (error) {
-    return { ok: false, error: error.message };
-  }
+function composeStatus(tickState) {
+  const state = tickState || { applies: [], error: '', verify: null, appliedToken: '' };
+  const status = { v: 1, at: new Date().toISOString(), applies: state.applies || [], models: null, error: state.error || '' };
+  if (state.verify) status.verify = state.verify;
+  if (typeof state.appliedToken === 'string') status.appliedToken = state.appliedToken;
+  const built = lastBuild;
+  status.models = {
+    ok: !!(built && built.models && built.models.ok),
+    count: (built && built.models && built.models.count) || 0,
+    generated: !!(built && built.models && built.models.generated),
+    ageSec: modelsAge(),
+    error: (built && built.models && built.models.error) || (built && built.error) || ''
+  };
+  status.usage = {
+    ok: !!(built && built.usage && built.usage.ok),
+    requests: (built && built.usage && built.usage.requests) || 0,
+    generated: !!(built && built.usage && built.usage.generated),
+    error: (built && built.usage && built.usage.error) || ''
+  };
+  return status;
 }
 
-// tick applies every save this machine has not applied yet, refreshes the model
-// list, and writes the page's status script. It never throws: a host that dies
-// on one bad file stops applying every later save.
-function tick() {
-  if (ticking) return null;
-  ticking = true;
-  const status = { v: 1, at: new Date().toISOString(), applies: [], models: null, error: '' };
-  try {
-    let results = [];
-    try {
-      results = applier.applyPendingOptions();
-    } catch (error) {
-      status.error = 'apply failed: ' + error.message;
-    }
-    for (const item of results) {
-      const r = item.result || {};
-      status.applies.push({
-        spec: item.spec,
-        token: item.token,
-        applied: !!r.applied,
-        reason: r.reason || '',
-        prices: r.prices || 0,
-        peakProviders: r.peakProviders || 0,
-        error: r.error || r.peakError || ''
-      });
-    }
-    const models = refreshModels(false);
-    status.models = { ok: !!models.ok, count: models.models || 0, generated: !!models.generated, ageSec: modelsAge(), error: models.error || '' };
-    const usage = refreshUsage();
-    status.usage = { ok: !!usage.ok, requests: usage.requests || 0, generated: !!usage.generated, error: usage.error || '' };
-    // What settings.json actually holds for the prices the page saved: the page
-    // says 'saved', this says whether magpie bills that price.
-    try {
-      // Only priceChanges is a save; customPrices is the stored map, and
-      // verifying against it would report the whole table as "applied" even
-      // when this save changed nothing (same fallback as apply-options.js).
-      const options = matcher.readPluginOptions(SELF_ROOT) || {};
-      const saved = options.priceChanges && typeof options.priceChanges === 'object'
-        ? options.priceChanges
-        : {};
-      status.verify = matcher.verifyCustomPrices(saved);
-      status.appliedToken = applier.readApplied().token || '';
-    } catch (error) {
-      status.verify = { checked: 0, matched: 0, mismatches: [], error: error.message };
-    }
-  } finally {
-    ticking = false;
-  }
+function writeStatus(status) {
+  lastStatus = status;
   // The page re-reads this file by <script src>; rewriting it on every tick
   // would have the page revalidate a file whose content it already has. Only a
   // change in what the page acts on counts: the timestamp, the model list's age
@@ -175,12 +215,59 @@ function tick() {
     verify: status.verify,
     appliedToken: status.appliedToken,
     models: status.models && { ok: status.models.ok, count: status.models.count, error: status.models.error },
+    usage: status.usage && { ok: status.usage.ok, requests: status.usage.requests, error: status.usage.error },
     error: status.error
   });
   if (signature !== lastSignature) {
     if (writeIfChanged(STATUS_FILE, statusScript(status))) lastSignature = signature;
   }
-  return status;
+}
+
+// tick applies every save this machine has not applied yet, asks for a rebuild,
+// and writes the page's status script. It never throws: a host that dies on one
+// bad file stops applying every later save. It also never parses the call log:
+// that is the worker's, and this is magpie's shared thread.
+function tick() {
+  const status = { v: 1, at: new Date().toISOString(), applies: [], models: null, error: '' };
+  let applies = [];
+  try {
+    applies = applier.applyPendingOptions();
+  } catch (error) {
+    status.error = 'apply failed: ' + error.message;
+  }
+  for (const item of applies) {
+    const r = item.result || {};
+    status.applies.push({
+      spec: item.spec,
+      token: item.token,
+      applied: !!r.applied,
+      reason: r.reason || '',
+      prices: r.prices || 0,
+      peakProviders: r.peakProviders || 0,
+      error: r.error || r.peakError || ''
+    });
+  }
+  requestBuild(false);
+  const tickState = { applies: status.applies, error: status.error, verify: null, appliedToken: '' };
+  // What settings.json actually holds for the prices the page saved: the page
+  // says 'saved', this says whether magpie bills that price.
+  try {
+    // Only priceChanges is a save; customPrices is the stored map, and
+    // verifying against it would report the whole table as "applied" even
+    // when this save changed nothing (same fallback as apply-options.js).
+    const options = matcher.readPluginOptions(SELF_ROOT) || {};
+    const saved = options.priceChanges && typeof options.priceChanges === 'object'
+      ? options.priceChanges
+      : {};
+    tickState.verify = matcher.verifyCustomPrices(saved);
+    tickState.appliedToken = applier.readApplied().token || '';
+  } catch (error) {
+    tickState.verify = { checked: 0, matched: 0, mismatches: [], error: error.message };
+  }
+  lastTick = tickState;
+  const merged = composeStatus(tickState);
+  writeStatus(merged);
+  return merged;
 }
 
 function stop() {
@@ -188,16 +275,27 @@ function stop() {
     clearInterval(timer);
     timer = null;
   }
+  if (worker) {
+    try {
+      worker.terminate();
+    } catch {}
+    worker = null;
+  }
 }
 
 // MagpieModelsPricePlugin is the plugin function the host calls. It answers the
-// hooks magpie runs (config only), and starts the apply loop once.
+// hooks magpie runs (config only) and starts the loop, and it returns at once:
+// the build it needs is on another thread, so magpie's load is not waiting on a
+// catalog scan.
 async function MagpieModelsPricePlugin(_input, _options) {
   if (!timer) {
-    tick();
     timer = setInterval(tick, TICK_MS);
     if (timer.unref) timer.unref();
     process.once('exit', stop);
+    // Not called here: magpie awaits this function at load, and the first tick
+    // applies saves. On a timer of its own, one turn later — and not unref'd,
+    // or a host with nothing else to do would exit before it ran.
+    setTimeout(tick, 0);
   }
   return {
     // magpie runs every plugin's config hook: answering nothing registers no
@@ -209,4 +307,4 @@ async function MagpieModelsPricePlugin(_input, _options) {
 module.exports = MagpieModelsPricePlugin;
 module.exports.default = { id: 'models-price', server: MagpieModelsPricePlugin };
 module.exports.server = MagpieModelsPricePlugin;
-module.exports.__host = { tick, stop, refreshModels, refreshUsage, statusScript, STATUS_FILE, MODELS_FILE, USAGE_FILE, PAGE_DIR, TICK_MS };
+module.exports.__host = { tick, stop, settle, statusScript, STATUS_FILE, MODELS_FILE, USAGE_FILE, PAGE_DIR, TICK_MS };

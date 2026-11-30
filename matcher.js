@@ -852,21 +852,29 @@ function matchModel(target, catalog) {
   return null;
 }
 
-function scanAll() {
+// scanAll builds the model list the page draws. It does not read the call log:
+// a full fold of a 72 MB usage.jsonl cost 0.3-0.8 s, and this ran on magpie's
+// one shared plugin thread on every rebuild (PR #1576 fourth review). A caller
+// that wants per-model usage passes an accumulator it already has; the page
+// gets its numbers from usage-data.js, which the host builds incrementally.
+function scanAll(opts) {
+  const usage = opts && opts.usage && typeof opts.usage === 'object' ? opts.usage : null;
+  const channelUsage = usage ? usage.channelUsage || {} : null;
+  const bareUsage = usage ? usage.bareUsage || {} : null;
+
   const catalog = loadCatalog();
   const allModels = getMagpieModels();
   const statuses = getPricingStatus(allModels);
-  const { channelUsage, bareUsage, totalSummary } = getUsageData();
 
   const report = [];
   for (const s of statuses) {
     const matchResult = matchModel(s.model, catalog);
     const peak = peakRuleFor(s.modelObj.provider, s.modelObj.id || s.modelObj.fullName || s.model);
     const bare = s.modelObj.id || (s.model.includes('/') ? s.model.split('/')[1] : s.model);
-    const chUsage = channelUsage[s.model] || null;
-    const bUsage = bareUsage[bare] || null;
+    const chUsage = channelUsage ? channelUsage[s.model] || null : null;
+    const bUsage = bareUsage ? bareUsage[bare] || null : null;
 
-    report.push({
+    const row = {
       model: s.model,
       name: s.modelObj.name,
       provider: s.modelObj.provider,
@@ -879,8 +887,6 @@ function scanAll() {
       peakRule: peak,
       // the shape the page's bundled data still carries
       offPeakPreset: { supported: peak.supported, factor: peak.factor, vendor: peak.vendor, name: peak.name },
-      usage: chUsage,
-      bareUsage: bUsage,
       matched: matchResult ? {
         provider: matchResult.match.provider,
         model: matchResult.match.model,
@@ -895,7 +901,13 @@ function scanAll() {
           matchResult.match.cost.cache_write
         ].join(',')
       } : null
-    });
+    };
+    // A caller that brought no accumulator gets no usage keys at all, rather
+    // than two nulls per model: the list is written to the page as JSON, and
+    // "usage": null 372 times is weight that says nothing.
+    if (channelUsage) row.usage = chUsage;
+    if (bareUsage) row.bareUsage = bUsage;
+    report.push(row);
   }
   return report;
 }

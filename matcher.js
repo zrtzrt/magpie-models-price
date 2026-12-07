@@ -1211,6 +1211,11 @@ function verifyCustomPrices(customOverrides = {}) {
 // 这里只负责校验与读写，时段怎么计价仍由 Magpie 自己算（internal/provider/ratewindow.go）。
 const RATE_WINDOWS_MAX = 8;
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$|^24:00$/;
+// Magpie 的 RateWindow 还有一个 Models 字段（provider.RateWindow.Models []string）：
+// 为空表示「该渠道所有模型」，非空时只对这些模型生效，取窗口的函数是
+// RateWindowsForModelOf(prov, model)。插件不写它，Magpie 设置页就把整条渠道
+// 都算进峰谷（页面上显示「全部模型」），非 DeepSeek 模型也被 ×2。
+const RATE_WINDOW_MODELS_MAX = 64;
 
 // 每个按小时计费渠道的官方时段（北京时间），倍率沿用 Magpie 的 PeakFactor。
 function recommendedRateWindows(providerId, modelId = '') {
@@ -1230,6 +1235,20 @@ function recommendedRateWindows(providerId, modelId = '') {
   ];
 }
 
+// 一个窗口的模型作用域：去空、去重、保留渠道给的原样 id（大小写敏感，
+// 与 providers.json / providers-state.json 里的模型 id 一致）。
+function normalizeRateWindowModels(value) {
+  const list = Array.isArray(value) ? value : [];
+  const out = [];
+  for (const item of list) {
+    const id = String(item == null ? '' : item).trim();
+    if (!id || out.includes(id)) continue;
+    out.push(id);
+    if (out.length >= RATE_WINDOW_MODELS_MAX) break;
+  }
+  return out;
+}
+
 function normalizeRateWindows(windows) {
   const list = Array.isArray(windows) ? windows : [];
   if (list.length > RATE_WINDOWS_MAX) return { ok: false, error: 'at most ' + RATE_WINDOWS_MAX + ' windows' };
@@ -1247,6 +1266,9 @@ function normalizeRateWindows(windows) {
     days = Array.from(new Set(days)).sort((a, b) => a - b);
     const item = { start: start, end: end, rate: Math.round(rate * 1000) / 1000 };
     if (days.length) item.days = days;
+    // 空数组等于「全部模型」，不落盘，免得 Magpie 设置页把空作用域当全渠道。
+    const models = normalizeRateWindowModels(w.models);
+    if (models.length) item.models = models;
     out.push(item);
   }
   return { ok: true, windows: out };
@@ -1264,10 +1286,15 @@ function listRateWindowTargets() {
   return {
     providers: list.map((p) => {
       const bill = channelPeakBill(p.id || '');
+      const windows = Array.isArray(p.rateWindows) ? p.rateWindows : [];
+      // 这些窗口实际作用到哪些模型：空 = Magpie 眼里是「全部模型」，插件不再写这种。
+      const scoped = [];
+      for (const w of windows) for (const id of w.models || []) if (!scoped.includes(id)) scoped.push(id);
       return {
         id: p.id || '',
         name: p.name || p.id || '',
-        rateWindows: Array.isArray(p.rateWindows) ? p.rateWindows : [],
+        rateWindows: windows,
+        scopedModels: scoped,
         recommended: recommendedRateWindows(p.id || ''),
         peak: !!bill,
         peakName: bill ? bill.name : ''
@@ -1313,10 +1340,29 @@ function modelPeakKeyFor(modelId = '') {
   return cleanModelName(String(modelId || '').split('/').pop().split(':')[0]);
 }
 
-function modelPeakConfigFor(modelPeaks, providerId, modelId) {
+// 页面的峰谷配置按「模型族」保存：trae-cn 的 DeepSeek-V4-Flash-max、-official、
+// -0731 这些变体都归到基础名。写 Magpie 窗口时用同一套 key 去查，才不会把
+// 「用户关掉了这一族」读成「没配置过 → 默认开」。
+const PEAK_FAMILY_SUFFIXES = ['-max', '-auto', '-official', '-highspeed', '-turbo-x'];
+function modelPeakFamilyKeys(modelId = '') {
   const key = modelPeakKeyFor(modelId);
-  if (modelPeaks && Object.prototype.hasOwnProperty.call(modelPeaks, key)) {
-    return normalizeModelPeakConfig(modelPeaks[key]);
+  if (!key) return [];
+  const out = [key];
+  for (const suffix of PEAK_FAMILY_SUFFIXES) {
+    if (key.endsWith(suffix) && key.length > suffix.length) out.push(key.slice(0, -suffix.length));
+  }
+  const undated = key.replace(/-\d{4}$/, '');
+  if (undated !== key && undated) out.push(undated);
+  return Array.from(new Set(out.filter(Boolean)));
+}
+
+function modelPeakConfigFor(modelPeaks, providerId, modelId) {
+  if (modelPeaks) {
+    for (const key of modelPeakFamilyKeys(modelId)) {
+      if (Object.prototype.hasOwnProperty.call(modelPeaks, key)) {
+        return normalizeModelPeakConfig(modelPeaks[key]);
+      }
+    }
   }
   const bill = peakBillFor(providerId, modelId);
   if (!bill) return { enabled: false, rate: PEAK_FACTOR, windows: [] };
@@ -1335,18 +1381,25 @@ function modelPeakConfigSignature(cfg) {
   });
 }
 
-function modelPeakWindowsToRateWindows(cfg) {
+// 把一族模型的配置变成 Magpie 的窗口；models 是这组窗口作用的模型 id，
+// 空数组会退回「整渠道」，所以调用方必须传具体模型。
+function modelPeakWindowsToRateWindows(cfg, models = []) {
   if (!cfg || !cfg.enabled) return [];
-  return (cfg.windows || []).map((w) => ({
-    days: Array.isArray(w.days) ? w.days.slice() : [],
-    start: w.start,
-    end: w.end,
-    rate: Number(cfg.rate) || PEAK_FACTOR
-  }));
+  const scope = normalizeRateWindowModels(models);
+  return (cfg.windows || []).map((w) => {
+    const item = {
+      days: Array.isArray(w.days) ? w.days.slice() : [],
+      start: w.start,
+      end: w.end,
+      rate: Number(cfg.rate) || PEAK_FACTOR
+    };
+    if (scope.length) item.models = scope.slice();
+    return item;
+  });
 }
 
-// providers-state.json 里各渠道实际挂载的模型；providers.json 的 models 常为空。
-function readStateModelIds() {
+// providers-state.json 里各渠道实际挂载的模型与开关；providers.json 的 models 常为空。
+function readStateProviders() {
   const out = {};
   try {
     if (!fs.existsSync(PROVIDERS_STATE_PATH)) return out;
@@ -1355,55 +1408,73 @@ function readStateModelIds() {
     for (const p of list) {
       const id = String((p && p.id) || '');
       if (!id) continue;
-      out[id] = (Array.isArray(p.models) ? p.models : [])
-        .map((m) => (typeof m === 'object' ? (m.id || m.model || '') : String(m || '')))
-        .filter(Boolean);
+      out[id] = {
+        off: !!(p && p.off),
+        models: (Array.isArray(p.models) ? p.models : [])
+          .map((m) => (typeof m === 'object' ? (m.id || m.model || '') : String(m || '')))
+          .filter(Boolean)
+      };
     }
   } catch {}
   return out;
 }
 
-// 把 modelPeaks 汇总到 providers.json 的渠道 rateWindows。返回每个渠道的处理结果。
+function readStateModelIds() {
+  const out = {};
+  for (const [id, info] of Object.entries(readStateProviders())) out[id] = info.models.slice();
+  return out;
+}
+
+// 把 modelPeaks 写成 providers.json 的渠道 rateWindows，每条窗口都带 models
+// 作用域：只有该渠道里确实参与峰谷的模型会被 ×rate，同渠道其他模型保持平价。
+// 没有任何模型参与时把窗口清掉——旧版按整条渠道写的窗口就是这样被纠正的。
 function syncModelPeakWindows(modelPeaks) {
   const checked = normalizeModelPeaks(modelPeaks);
   if (!checked.ok) return { ok: false, error: checked.error, results: [] };
   const cfg = readProvidersConfig();
   const list = cfg && Array.isArray(cfg.providers) ? cfg.providers : null;
   if (!list) return { ok: false, error: 'providers.json not found', results: [] };
-  const stateModelIds = readStateModelIds();
+  const state = readStateProviders();
   const results = [];
   for (const p of list) {
     const providerId = p.id || '';
-    const declared = Array.isArray(p.models) ? p.models : [];
-    const stateModels = stateModelIds[providerId] || [];
-    const models = declared.length ? declared : stateModels.map((id) => ({ id }));
-    if (!providerId || !models.length) continue;
-    const configured = [];
-    for (const m of models) {
-      const modelId = typeof m === 'object' ? (m.id || m.model || '') : String(m || '');
-      const key = modelPeakKeyFor(modelId);
-      if (!key || !Object.prototype.hasOwnProperty.call(checked.modelPeaks, key)) continue;
-      configured.push({ modelId, key, config: checked.modelPeaks[key] });
-    }
-    if (!configured.length) continue;
-    const signature = modelPeakConfigSignature(configured[0].config);
-    const conflict = configured.find((x) => modelPeakConfigSignature(x.config) !== signature);
-    if (conflict) {
-      results.push({
-        provider: providerId,
-        status: 'conflict',
-        models: configured.map((x) => x.key),
-        message: 'same provider has different model peak settings: ' + configured.map((x) => x.key).join(', ')
-      });
+    if (!providerId) continue;
+    const declared = (Array.isArray(p.models) ? p.models : [])
+      .map((m) => (typeof m === 'object' ? (m.id || m.model || '') : String(m || '')))
+      .filter(Boolean);
+    const info = state[providerId] || { off: false, models: [] };
+    const models = Array.from(new Set([...declared, ...info.models]));
+    const existing = Array.isArray(p.rateWindows) ? p.rateWindows : [];
+    if (!models.length) {
+      // 没有模型清单就没有作用范围可写；保留现状并报出来，绝不退回「全部模型」。
+      if (existing.length) results.push({ provider: providerId, status: 'skipped', message: 'no model list; rateWindows left untouched' });
       continue;
     }
-    const windows = modelPeakWindowsToRateWindows(configured[0].config);
+    const groups = new Map();
+    for (const modelId of models) {
+      const config = modelPeakConfigFor(checked.modelPeaks, providerId, modelId);
+      if (!config || !config.enabled || !Array.isArray(config.windows) || !config.windows.length) continue;
+      const signature = modelPeakConfigSignature(config);
+      const group = groups.get(signature) || { config: config, models: [] };
+      group.models.push(modelId);
+      groups.set(signature, group);
+    }
+    const windows = [];
+    for (const group of groups.values()) windows.push(...modelPeakWindowsToRateWindows(group.config, group.models));
+    if (windows.length > RATE_WINDOWS_MAX) {
+      results.push({ provider: providerId, status: 'error', error: 'windows exceed ' + RATE_WINDOWS_MAX + ': ' + windows.length });
+      continue;
+    }
+    // 关闭的渠道不新造窗口，只纠正已经存在的。
+    if (info.off && !existing.length) continue;
     const written = setRateWindows(providerId, windows);
+    const scoped = [];
+    for (const w of windows) for (const id of w.models || []) if (!scoped.includes(id)) scoped.push(id);
     results.push({
       provider: providerId,
       status: written.ok ? (written.written ? 'written' : 'unchanged') : 'error',
-      windows,
-      affectedModels: models.length,
+      windows: windows,
+      models: scoped,
       error: written.ok ? undefined : written.error
     });
   }
@@ -1421,7 +1492,10 @@ function setRateWindows(id, windows) {
   if (!list) return { ok: false, error: 'providers.json not found' };
   const p = list.find((x) => (x.id || '') === target);
   if (!p) return { ok: false, error: 'unknown provider: ' + target };
-  const before = JSON.stringify(p.rateWindows || []);
+  // 比较前先按同样的规则归一化：Magpie 自己写回时键顺序可能不同，
+  // 直接比字符串会让每次同步都判成「有变化」而重写文件。
+  const existing = normalizeRateWindows(p.rateWindows || []);
+  const before = JSON.stringify(existing.ok ? existing.windows : (p.rateWindows || []));
   const after = JSON.stringify(checked.windows);
   if (before === after) return { ok: true, written: false, windows: checked.windows };
   if (checked.windows.length) p.rateWindows = checked.windows;

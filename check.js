@@ -1350,6 +1350,92 @@ console.log('21. 测试模型清单复用 usage 折叠结果（PR #1576 合并�
 }
 
 // 16. 服务只绑回环、CORS 只回显本地来源、静态文件不越出 public/
+// 22. Magpie 的 RateWindow.Models：峰谷窗口必须带模型作用域，否则设置页把
+// 整条渠道都算进峰谷（页面上显示「全部模型」），非 DeepSeek 模型也被 ×2。
+console.log('22. 测试峰谷窗口的模型作用域（不得退回「全部模型」）...');
+{
+  const os = require('os');
+  const { execFileSync } = require('child_process');
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-price-scope-'));
+  const cfgDir = path.join(tmpHome, '.config', 'magpie');
+  const cacheDir = path.join(tmpHome, '.cache', 'magpie');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const cfgPath = path.join(cfgDir, 'providers.json');
+  const statePath = path.join(cacheDir, 'providers-state.json');
+  fs.writeFileSync(statePath, JSON.stringify({
+    providers: {
+      providers: [
+        { id: 'relay-a', models: [{ id: 'deepseek-v4-pro' }, { id: 'DeepSeek-V4-Pro-max' }, { id: 'glm-5.3' }] },
+        { id: 'relay-b', models: [{ id: 'glm-5.3' }, { id: 'mimo-v2.6-flash' }] }
+      ]
+    }
+  }, null, 2));
+  // relay-b 上留一条旧版「整渠道」窗口：同步后必须被清掉，而不是继续 ×2 全模型。
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    providers: [
+      { id: 'relay-a', name: 'Relay A' },
+      { id: 'relay-b', name: 'Relay B', rateWindows: [{ days: [1, 2, 3, 4, 5], start: '09:00', end: '12:00', rate: 2 }] }
+    ]
+  }, null, 2));
+
+  const runSync = (modelPeaks) => {
+    const out = execFileSync(process.execPath, ['-e', [
+      'const m = require("./matcher");',
+      'const fs = require("fs");',
+      'const res = m.syncModelPeakWindows(' + JSON.stringify(modelPeaks) + ');',
+      'const cfg = JSON.parse(fs.readFileSync(' + JSON.stringify(cfgPath) + ', "utf8"));',
+      'console.log(JSON.stringify({ ok: res.ok, status: res.results.map((r) => r.status), cfg }));'
+    ].join('\n')], {
+      cwd: __dirname,
+      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, XDG_CONFIG_HOME: '', XDG_CACHE_HOME: '' },
+      encoding: 'utf8'
+    });
+    return JSON.parse(out.trim().split('\n').pop());
+  };
+
+  const first = runSync({});
+  assert.strictEqual(first.ok, true, '同步应成功');
+  const relayA = first.cfg.providers.find((p) => p.id === 'relay-a');
+  const relayB = first.cfg.providers.find((p) => p.id === 'relay-b');
+  assert.ok(Array.isArray(relayA.rateWindows) && relayA.rateWindows.length === 2, 'relay-a 应写入两个时段窗口');
+  for (const w of relayA.rateWindows) {
+    assert.deepStrictEqual(w.models, ['deepseek-v4-pro', 'DeepSeek-V4-Pro-max'],
+      '窗口只能带该渠道的 DeepSeek 模型，实际 ' + JSON.stringify(w.models));
+  }
+  assert.strictEqual(relayB.rateWindows, undefined, '没有 DeepSeek 模型的渠道必须清掉整渠道窗口');
+
+  // 幂等：同样的输入再同步一次不应重写 providers.json（Magpie 自己写回时键顺序会变）。
+  const again = runSync({});
+  assert.ok(again.status.every((s) => s === 'unchanged'), '重复同步应全部 unchanged，实际 ' + again.status.join(','));
+
+  // 关掉这一族（页面按模型族保存）后，变体也必须退出作用域，窗口随之清空。
+  const off = runSync({ 'deepseek-v4-pro': { enabled: false, rate: 2, windows: [{ days: [1], start: '09:00', end: '12:00' }] } });
+  const relayAOff = off.cfg.providers.find((p) => p.id === 'relay-a');
+  assert.strictEqual(relayAOff.rateWindows, undefined, '关掉模型族后不应再留窗口（变体也算同族）');
+
+  // 单独给一个变体配倍率时，它那条窗口只作用于它自己，别的模型看不到这条。
+  const only = runSync({ 'deepseek-v4-pro-max': { enabled: true, rate: 3, windows: [{ days: [2], start: '10:00', end: '11:00' }] } });
+  const relayAOnly = only.cfg.providers.find((p) => p.id === 'relay-a');
+  const custom = (relayAOnly.rateWindows || []).filter((w) => w.rate === 3);
+  assert.strictEqual(custom.length, 1, '自定义倍率应只生成一条窗口');
+  assert.deepStrictEqual(custom[0].models, ['DeepSeek-V4-Pro-max'], '作用域应只含被开启的那个模型');
+  assert.ok((relayAOnly.rateWindows || []).every((w) => !(w.models || []).includes('glm-5.3')),
+    '非 DeepSeek 模型不得进入任何窗口作用域');
+
+  // normalizeRateWindows 保留并清洗 models；空作用域不落盘。
+  const normalized = matcher.normalizeRateWindows([
+    { days: [1], start: '09:00', end: '12:00', rate: 2, models: ['a', 'a', ' b ', ''] },
+    { days: [2], start: '09:00', end: '12:00', rate: 2, models: [] }
+  ]);
+  assert.strictEqual(normalized.ok, true, '窗口校验应通过');
+  assert.deepStrictEqual(normalized.windows[0].models, ['a', 'b'], 'models 应去空去重，实际 ' + JSON.stringify(normalized.windows[0].models));
+  assert.strictEqual(normalized.windows[1].models, undefined, '空 models 不应落盘（Magpie 会当成全部模型）');
+
+  fs.rmSync(tmpHome, { recursive: true, force: true });
+  console.log('   ✓ 窗口带模型作用域、无 DeepSeek 的渠道被清空、关族即退出、空作用域不落盘');
+}
+
 console.log('16. 测试本地服务边界（回环绑定 / CORS / 静态目录）...');
 {
   const os = require('os');

@@ -234,9 +234,16 @@ async function main() {
     return;
   }
   if (command === 'ui' || command === 'serve') {
-    const { startServer } = require('../server');
+    const { startServer, server } = require('../server');
     const portArg = args.find((a) => a.startsWith('--port='));
-    return startServer(portArg ? parseInt(portArg.split('=')[1], 10) : 3456);
+    const preferred = portArg ? parseInt(portArg.split('=')[1], 10) : 3456;
+    await startServer(preferred);
+    // 端口是运行时才知道的：打印实际绑上的那个，用户点了才能打开对的地方。
+    const addr = server.address();
+    const actual = addr && typeof addr === 'object' ? addr.port : preferred;
+    console.log('✓ 独立控制台已就绪：http://127.0.0.1:' + actual +
+      (actual === preferred ? '' : '（首选 ' + preferred + ' 被占用，已顺延到 ' + actual + '）'));
+    return;
   }
   console.log('magpie-models-price — 纯页面插件的命令行工具');
   console.log('  sync [--force]      生成 page/models-data.js（安装后先跑一次）');
@@ -247,7 +254,7 @@ async function main() {
   console.log('  mode <api-only|all> 切换页面统计口径');
   console.log('  match-public        把 models.dev 公价应用到未定价模型');
   console.log('  set/reset <model>   直接设置或清除模型价格');
-  console.log('  ui                  打开独立网页控制台');
+  console.log('  ui [--port=N]       打开独立网页控制台（端口被占用时自动顺延到空闲端口）');
 }
 
 main().catch((err) => {

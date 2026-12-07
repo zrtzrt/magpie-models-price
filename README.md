@@ -106,7 +106,7 @@ Magpie 把**所有插件跑在一个共享线程上**，而且会在加载时 `a
 
 `XDG_*` 只有写成绝对路径才生效（与宿主 `internal/appdir` 的判断一致），相对值会被忽略并回落到主目录。首次运行时 `~/.config/magpie` 尚不存在也会自动创建。
 
-宿主不监听任何端口（没有 `page.service`），只读写文件。
+宿主不监听任何端口（没有 `page.service`），只读写文件；只有 CLI 的 `ui` 子命令会起一个独立控制台，它先探测端口、只绑空闲端口（见下）。
 
 **读权限**：manifest 只声明 `usage:summary` / `usage:day`，不申请 `providers:list`；供应商名称与启用状态由宿主生成进 `page/models-data.js`。
 
@@ -125,18 +125,39 @@ magpie-models-price mode all         # 切换统计口径（全部等值公价�
 magpie-models-price match-public     # 把 models.dev 公价应用到全部未定价模型
 magpie-models-price set <model> <in,out,cache_read,cache_write>
 magpie-models-price reset <model>
-magpie-models-price ui               # 可选独立 Web 控制台（127.0.0.1:3456）
+magpie-models-price ui [--port=N]    # 可选独立 Web 控制台（首选 127.0.0.1:3456，被占用自动顺延）
 ```
+
+### 端口：先探测，只绑空闲端口
+
+`ui` 起的控制台**不会复用**任何已经有人在听的端口。首选端口（`--port=N`，否则 `PORT` 环境变量，默认 `3456`）被占用时，它按 `3456`、`3457`…… 逐个直接 `listen`，落到第一个真正绑上的端口，并把它打印出来：
+
+```
+[magpie-models-price] listening on 127.0.0.1:3459 (preferred 3456)
+✓ 独立控制台已就绪：http://127.0.0.1:3459（首选 3456 被占用，已顺延到 3459）
+```
+
+候选用完（默认 10 个）仍然没有空端口时，直接报错退出，不会静默失败。实际端口也可以问 `GET /__whoami`（等价于 `/health`）：
+
+```json
+{"ok":true,"app":"magpie-models-price","port":3459,"preferred":3456}
+```
+
+`app` 字段是给探测方核对身份用的：端口上答话的是不是本插件，一问便知，不必猜。
 
 ## 开发与测试
 
 ```bash
-node check.js      # 21 组自测：目录解析、保存只写改动、清单与宿主、用量口径、宿主不阻塞、折叠复用、CLI、服务边界、页面 CSP
+node check.js      # 22 组自测：目录解析、保存只写改动、清单与宿主、用量口径、宿主不阻塞、折叠复用、CLI、服务边界（含端口顺延）、页面 CSP
 ```
 
 CI 在 ubuntu / macOS / Windows 三平台 × Node 20/22/24 跑同一套测试，并检查打包产物不含任何本地配置。
 
 ## 升级说明
+
+### v2.1.5 → v2.1.6
+
+`ui` 控制台不再「复用」已占用的端口：以前首选端口被别的进程占着时，它只打印一句 `reusing the existing instance` 就当启动成功，用户点开的其实是别人的服务。现在改成先探测、只绑空闲端口，并把实际端口打印出来（`/__whoami` 可查）。插件本体与页面行为不变，宿主依旧不监听端口。
 
 ### v2 → v2.1
 

@@ -4,7 +4,15 @@ const fs = require('fs');
 const path = require('path');
 const matcher = require('./matcher');
 
-const PORT = process.env.PORT || 3456;
+const APP_ID = 'magpie-models-price';
+const PORT = Number.parseInt(process.env.PORT, 10) || 3456;
+// 首选端口被占用时最多往后试这么多个（3456..3465）：够绕开别人的服务，
+// 又不会在端口被占满时无限试探。
+const PORT_SPAN = 10;
+// boundPort / preferredPort 只服务于 /__whoami：探测端口的工具（以及本仓库
+// 的测试）要能核对「这个端口上跑的到底是不是本插件」。
+let boundPort = null;
+let preferredPort = PORT;
 // Loopback only: the service writes settings.json and providers.json, and
 // listening on every interface put those writes on the LAN (and on whatever a
 // DNS rebinding page resolves to 127.0.0.1). The plugin page in magpie's window
@@ -36,6 +44,16 @@ function loopbackHost(req) {
   const host = String(req.headers.host || '');
   const name = host.replace(/:\d+$/, '').replace(/^\[/, '').replace(/\]$/, '');
   return name === '127.0.0.1' || name === 'localhost' || name === '::1';
+}
+
+// pathnameOf 只取路径：先解析再判权限，坏掉的 URL 不能把进程带崩
+// （旧写法 new URL() 没有兜底，一个畸形请求就是一次未捕获异常）。
+function pathnameOf(req) {
+  try {
+    return new URL(req.url || '/', 'http://' + (req.headers.host || HOST)).pathname;
+  } catch {
+    return '';
+  }
 }
 
 // refusal is why this request may not touch the user's files, or "" when it
@@ -96,15 +114,25 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
 
+  const pathname = pathnameOf(req);
+
+  // 端口发现端点：只回答「我是谁、我绑在哪个端口」，不含任何用户数据，
+  // 所以不套用写接口那套 Origin 白名单（页面可能来自 magpie 自己的 origin）；
+  // Host 仍必须是回环名字，否则 DNS rebinding 页面能借它扫本机端口。
+  if ((pathname === '/__whoami' || pathname === '/health') && (req.method === 'GET' || req.method === 'HEAD')) {
+    if (!loopbackHost(req)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('this service answers 127.0.0.1 only');
+    }
+    return sendJson(res, { ok: true, app: APP_ID, port: boundPort, preferred: preferredPort });
+  }
+
   // A request this service must not answer never reaches a route.
   const denied = refusal(req);
   if (denied) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end(denied);
   }
-
-  const parsedUrl = new URL(req.url, 'http://' + req.headers.host);
-  const pathname = parsedUrl.pathname;
 
   // API Routes
   if (pathname === '/api/usage' && req.method === 'GET') {
@@ -315,25 +343,67 @@ const server = http.createServer((req, res) => {
   res.end('Not found');
 });
 
-function startServer(port = PORT) {
-  return new Promise((resolve) => {
-    server.once('error', (err) => {
-      if (err && err.code === 'EADDRINUSE') {
-        console.log(`Magpie Price Matcher Web UI already served on port ${port}; reusing the existing instance`);
-      } else {
-        console.warn(`Magpie Price Matcher Web UI unavailable on port ${port}: ${err && (err.code || err.message)}`);
-      }
-      resolve(null);
-    });
-    server.listen(port, HOST, () => {
-      console.log(`Magpie Price Matcher Web UI running at http://${HOST}:${port}`);
-      resolve(server);
-    });
+// listenOn 只试一个端口，成功就 resolve 实际绑上的端口。失败时把原始错误
+// 抛出去（保留 code），好让调用方区分「别人占着」和「本机不给」。
+function listenOn(target, port) {
+  return new Promise((resolve, reject) => {
+    const onListening = () => {
+      target.removeListener('error', onError);
+      resolve(port);
+    };
+    const onError = (err) => {
+      target.removeListener('listening', onListening);
+      reject(err);
+    };
+    target.once('listening', onListening);
+    target.once('error', onError);
+    target.listen(port, HOST);
   });
 }
 
-module.exports = { startServer, server };
+// bindFreePort 逐个候选端口直接 listen(port, HOST)，返回第一个真正绑上的端口。
+// 它绝不「复用」别人已经占着的端口：旧实现在 EADDRINUSE 时只打印一句
+// "reusing the existing instance" 就 resolve(null)，于是占用者（可能是别的插件、
+// 也可能是自己上一代没退干净的进程）被当成本服务，页面和 CLI 都在跟它说话。
+// 现在遇到 EADDRINUSE/EACCES 就换下一个候选，span 个都试完则抛出明确错误。
+async function bindFreePort(preferred, span = PORT_SPAN, target = server) {
+  const start = Math.trunc(Number(preferred));
+  if (!Number.isFinite(start) || start < 1 || start > 65535) {
+    throw new Error(`[${APP_ID}] invalid port: ${preferred}（应为 1-65535 的整数）`);
+  }
+  const width = Math.max(1, Math.trunc(Number(span)) || PORT_SPAN);
+  const last = Math.min(65535, start + width - 1);
+  const taken = [];
+  for (let p = start; p <= last; p++) {
+    try {
+      await listenOn(target, p);
+      return p;
+    } catch (err) {
+      const code = (err && err.code) || '';
+      if (code !== 'EADDRINUSE' && code !== 'EACCES') {
+        throw new Error(`[${APP_ID}] cannot listen on ${HOST}:${p}: ${code || (err && err.message)}`);
+      }
+      taken.push(p);
+    }
+  }
+  throw new Error(`[${APP_ID}] no free port in ${HOST}:${start}-${last}（已被占用: ${taken.join(', ')}）`);
+}
+
+// startServer 先探测再绑定，并把实际端口打出来：端口是运行时才知道的事实，
+// 打印首选端口只会让用户点到一个不是本服务的地方。
+async function startServer(preferred = PORT, span = PORT_SPAN) {
+  preferredPort = preferred;
+  boundPort = await bindFreePort(preferred, span);
+  console.log(`[${APP_ID}] listening on ${HOST}:${boundPort} (preferred ${preferred})`);
+  console.log(`Magpie Price Matcher Web UI running at http://${HOST}:${boundPort}`);
+  return server;
+}
+
+module.exports = { startServer, bindFreePort, server, APP_ID };
 
 if (require.main === module) {
-  startServer();
+  startServer().catch((err) => {
+    console.error(err && err.message ? err.message : String(err));
+    process.exit(1);
+  });
 }

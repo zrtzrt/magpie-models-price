@@ -1436,16 +1436,16 @@ console.log('22. 测试峰谷窗口的模型作用域（不得退回「全部模
   console.log('   ✓ 窗口带模型作用域、无 DeepSeek 的渠道被清空、关族即退出、空作用域不落盘');
 }
 
-console.log('16. 测试本地服务边界（回环绑定 / CORS / 静态目录）...');
+console.log('16. 测试本地服务边界（回环绑定 / CORS / 静态目录 / 端口顺延）...');
 {
   const os = require('os');
   const http = require('http');
   const { spawn } = require('child_process');
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-price-srv-'));
   // A port the system says is free, rather than a random guess: a guess can land
-  // on something the machine already listens on, and then startServer resolves
-  // with the EADDRINUSE message instead of binding, which looks like a failed
-  // loopback check rather than a taken port.
+  // on something the machine already listens on, and startServer would then fall
+  // back to a neighbouring port — the request helper below could not reach it,
+  // which looks like a failed loopback check rather than a taken port.
   const port = Number(execFileSync(process.execPath, ['-e',
     'const s = require("net").createServer();' +
     's.listen(0, "127.0.0.1", () => { process.stdout.write(String(s.address().port)); s.close(); });'
@@ -1465,8 +1465,8 @@ console.log('16. 测试本地服务边界（回环绑定 / CORS / 静态目录�
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let bound = '';
-  const request = (opts, body) => new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, ...opts }, (res) => {
+  const requestOn = (target, opts, body) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: target, ...opts }, (res) => {
       let data = '';
       res.on('data', (c) => { data += c; });
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data }));
@@ -1474,6 +1474,46 @@ console.log('16. 测试本地服务边界（回环绑定 / CORS / 静态目录�
     req.on('error', reject);
     if (body) req.write(body);
     req.end();
+  });
+  const request = (opts, body) => requestOn(port, opts, body);
+
+  // 端口顺延测试用到的额外进程与占位监听，失败时也要收干净，否则它们会一直占着端口。
+  const spawned = [child];
+  let blocker = null;
+
+  // killChild 等进程真的退出：端口是它退出之后才释放的，紧接着再绑同一个端口
+  // 会拿到 EADDRINUSE，测试就会把一次正常的顺延判成失败。
+  const killChild = (proc) => new Promise((resolve) => {
+    if (proc.exitCode !== null || proc.signalCode !== null) return resolve();
+    proc.once('exit', () => resolve());
+    proc.kill();
+  });
+
+  // startChild 起一个只做「探测端口 + 绑定」的子进程，把它实际绑上的端口
+  // （或抛出的错误原文）读回来。span 只在验证「span 用尽」时才传。
+  const startChild = (preferred, span) => new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, ['-e', [
+      'const { startServer, server } = require(' + JSON.stringify(path.join(__dirname, 'server.js')) + ');',
+      'startServer(' + preferred + (span ? ', ' + span : '') + ').then(() => {',
+      '  const a = server.address();',
+      '  console.log("port=" + (a && typeof a === "object" ? a.port : ""));',
+      '}).catch((e) => { console.log("err=" + e.message); });'
+    ].join('\n')], {
+      env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome, XDG_CONFIG_HOME: '', XDG_CACHE_HOME: '', PORT: String(preferred) },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    spawned.push(proc);
+    let out = '';
+    const timer = setTimeout(() => { reject(new Error('端口探测子进程超时: ' + out)); }, 15000);
+    const onData = (d) => {
+      out += String(d);
+      const hit = /port=(\d*)/.exec(out);
+      if (hit) { clearTimeout(timer); return resolve({ child: proc, port: hit[1] ? Number(hit[1]) : null, output: out }); }
+      if (/err=(.+)/.test(out)) { clearTimeout(timer); resolve({ child: proc, port: null, output: out }); }
+    };
+    proc.stdout.on('data', onData);
+    proc.stderr.on('data', onData);
+    proc.on('exit', (code) => { clearTimeout(timer); reject(new Error('端口探测子进程提前退出 ' + code + ': ' + out)); });
   });
   const ready = new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('server did not start')), 15000);
@@ -1511,12 +1551,69 @@ console.log('16. 测试本地服务边界（回环绑定 / CORS / 静态目录�
     assert.notStrictEqual(traversal.status, 200, '编码的 ../ 不应读到 public/ 之外的文件');
     const ok = await request({ path: '/index.html' });
     assert.strictEqual(ok.status, 200, 'public/ 内的静态文件应正常返回');
-    child.kill();
-    fs.rmSync(tmpHome, { recursive: true, force: true });
     console.log('   ✓ 仅回环监听、CORS 白名单、静态目录不可穿越');
+
+    // ---- 端口冲突：首选端口被别的进程占住时，必须顺延到下一个空闲端口 ----
+    // 旧实现遇到 EADDRINUSE 打印一句 "reusing the existing instance" 就 resolve(null)：
+    // 陌生服务被当成本服务，用户改的价格发给了别人。现在要落到下一个空闲端口，
+    // 而且这个端口必须能被 /__whoami 认出来。
+    await killChild(child);
+    const net = require('net');
+    // Windows 上刚退出的进程可能还握着端口一小会儿，占位监听失败就重试几次，
+    // 别把「端口还没释放」误报成顺延逻辑出错。
+    const blockPort = async (p) => {
+      for (let i = 0; i < 20; i++) {
+        const s = net.createServer(() => {});
+        const ok = await new Promise((resolve) => {
+          s.once('error', () => resolve(false));
+          s.listen(p, '127.0.0.1', () => resolve(true));
+        });
+        if (ok) return s;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error('无法占住端口 ' + p + '（前一个服务可能还没释放）');
+    };
+    blocker = await blockPort(port);
+    // 占位进程就绪后再算「下一个空闲端口」：断言的是真实的期望值，不是猜的。
+    const canBind = (p) => new Promise((resolve) => {
+      const s = net.createServer();
+      s.once('error', () => resolve(false));
+      s.listen(p, '127.0.0.1', () => s.close(() => resolve(true)));
+    });
+    let expected = null;
+    for (let p = port + 1; p <= port + 9 && p <= 65535; p++) {
+      if (await canBind(p)) { expected = p; break; }
+    }
+    assert.ok(expected, '首选端口之后应能找到一个空闲端口（这台机器端口太挤，测试无法进行）');
+
+    const fallback = await startChild(port);
+    assert.strictEqual(fallback.port, expected,
+      '首选 ' + port + ' 被占用时应顺延到下一个空闲端口 ' + expected + '，实际 ' + fallback.port);
+    assert.ok(fallback.output.includes('listening on 127.0.0.1:' + expected + ' (preferred ' + port + ')'),
+      '启动日志应打印实际端口与首选端口，实际输出: ' + fallback.output.trim());
+    const who = await requestOn(expected, { path: '/__whoami' });
+    const whoJson = JSON.parse(who.body);
+    assert.deepStrictEqual({ ok: whoJson.ok, app: whoJson.app, port: whoJson.port },
+      { ok: true, app: 'magpie-models-price', port: expected },
+      '健康端点必须报出本插件身份与实际端口，实际 ' + who.body);
+    // 顺延后的端口真的在服务：页面/CLI 拿它发请求要能拿到数据。
+    const alive = await requestOn(expected, { path: '/api/status' });
+    assert.strictEqual(alive.status, 200, '顺延后的端口应能正常响应 API，实际 ' + alive.status);
+    await killChild(fallback.child);
+
+    // span 用尽：只允许试首选端口一个候选时，必须抛出明确错误，不许静默失败。
+    const exhausted = await startChild(port, 1);
+    assert.strictEqual(exhausted.port, null, 'span 用尽时不应绑定任何端口，实际 ' + exhausted.port);
+    assert.ok(/no free port/.test(exhausted.output) && /127\.0\.0\.1:\d+-\d+/.test(exhausted.output),
+      'span 用尽必须报出明确的端口错误，实际: ' + exhausted.output.trim());
+    blocker.close();
+    blocker = null;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    console.log('   ✓ 首选端口被占用时顺延到空闲端口、/__whoami 可发现、span 用尽抛错');
     console.log('\n🎉 所有测试用例 100% 通过！兼容本地与 CI 环境。');
   })().catch((e) => {
-    child.kill();
+    for (const proc of spawned) { try { proc.kill(); } catch { /* 已退出 */ } }
+    if (blocker) { try { blocker.close(); } catch { /* 已关闭 */ } }
     fs.rmSync(tmpHome, { recursive: true, force: true });
     console.error(e);
     process.exit(1);

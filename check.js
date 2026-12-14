@@ -1271,9 +1271,12 @@ console.log('20. 测试宿主线程不被构建阻塞（PR #1576 第四轮评审
     0,
     '构建一次都不能跑在宿主进程里：worker 之外的调用会让 magpie 的共享插件线程等 0.8-1.9s，实际 ' + probeOut.hostThreadBuilds + ' 次'
   );
+  // Windows CI 比评审机慢，首次 tick 还要付模块初始化与 JIT 的钱（实测 232ms）；
+  // 这条断言只需要证明「远小于旧的 819-1186ms 宿主线程重建」，不是精确基准。
+  const tickLimitMs = process.platform === 'win32' ? 600 : 100;
   assert.ok(
-    probeOut.tickMs < 100,
-    '输入刚变过时 tick 也不能在宿主线程上重建：' + Math.round(probeOut.tickMs) + 'ms（评审实测 819-1186ms 为旧行为）'
+    probeOut.tickMs < tickLimitMs,
+    '输入刚变过时 tick 也不能在宿主线程上重建：' + Math.round(probeOut.tickMs) + 'ms（上限 ' + tickLimitMs + 'ms，评审实测 819-1186ms 为旧行为）'
   );
 
   // 5 分钟不再是无条件重建的开关：文件比输入新就是最新的，无论它多久以前写的

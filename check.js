@@ -708,7 +708,7 @@ console.log('14. 测试实时用量合并与 api-only 统计口径...');
   // The snapshot the host writes wins: it counts every call, so the total and
   // the cards are the same sum. usage:day stays as the fallback only.
   const snapOk = api.mergeUsageSnapshot({
-    totalSummary: { requests: 38660, inputTokens: 600000000, outputTokens: 30000000, totalTokens: 630000000 },
+    totalSummary: { requests: 38660, inputTokens: 600000000, outputTokens: 30000000, totalTokens: 630000000, cacheRead: 5000000000 },
     bareUsage: { 'deepseek-v4.1-flash': { requests: 38419, totalTokens: 630000000, inputTokens: 600000000, outputTokens: 30000000 }, __unattributed__: { requests: 241 } },
     unattributed: 241
   });
@@ -729,6 +729,48 @@ console.log('14. 测试实时用量合并与 api-only 统计口径...');
   api.mergeLiveUsage({ summary: { requests: 123, totalTokens: 456, inputTokens: 300, outputTokens: 156, cacheRead: 0 }, models: { foo: { requests: 7, totalTokens: 70, inputTokens: 50, outputTokens: 20, cacheRead: 0 } } });
   assert.strictEqual(win.__MAGPIE_USAGE_SUMMARY__.requests, 123, '插件 /api/usage 结构仍应兼容');
   assert.strictEqual(win.__MAGPIE_BARE_USAGE__.foo.requests, 7, '插件 /api/usage 的模型用量应合并');
+  // 应用上报：不经过 magpie 的本地会话，宿主挂在 provider=session-unknown 上。
+  // 它只能补模型明细，不能把快照里网关自己的数改小。
+  const gatewayCalls = win.__MAGPIE_BARE_USAGE__['deepseek-v4.1-flash'].requests;
+  api.mergeLiveUsage({
+    period: 'all',
+    calls: 40000,
+    input: 700000000,
+    output: 40000000,
+    cacheRead: 5200000000,
+    agents: [
+      { models: [{ model: 'deepseek-v4.1-flash', provider: 'workbuddy', calls: 38419, input: 600000000, output: 30000000, cacheRead: 5000000000 }] },
+      { models: [{ model: 'agy/gemini-3.8-flash-tiered', provider: 'session-unknown', providerName: 'Local session', calls: 5599, input: 64896285, output: 2179117, cacheRead: 887658409 }] },
+      { models: [{ model: 'workbuddy/deepseek-v4.1-flash', provider: 'session-unknown', providerName: 'Local session', calls: 20, input: 1000, output: 100, cacheRead: 5000 }] }
+      ,{ models: [{ model: 'google/gemini-3.8-flash-lite', provider: 'Gemini CLI', calls: 7, input: 100, output: 10, cacheRead: 0 }] }
+    ]
+  }, { onlyReported: true });
+  assert.strictEqual(win.__MAGPIE_USAGE_SUMMARY__.requests, 40000, '宿主全量总数（含应用上报）应覆盖瓦片');
+  assert.strictEqual(win.__MAGPIE_BARE_USAGE__['deepseek-v4.1-flash'].requests, gatewayCalls + 20, '同一模型的应用上报应叠加在网关快照上，不能覆盖');
+  assert.ok(win.__MAGPIE_BARE_USAGE__['gemini-3.8-flash'], '应用上报的本地会话模型应进入用量表（去掉渠道前缀与 -tiered）');
+  assert.strictEqual(win.__MAGPIE_BARE_USAGE__['gemini-3.8-flash'].requests, 5599, '本地会话模型的调用数应保留');
+  assert.strictEqual(win.__MAGPIE_BARE_USAGE__['gemini-3.8-flash-lite'].requests, 7, '快照里没有的应用上报模型（真实渠道名下）也要并入');
+  assert.strictEqual(win.__MAGPIE_GATEWAY_SUMMARY__.requests, 38660, '网关基准应来自快照');
+  assert.strictEqual(win.__MAGPIE_REPORTED_USAGE__.requests, 40000 - 38660, '应用上报调用数应为宿主全量减网关');
+  assert.strictEqual(win.__MAGPIE_REPORTED_USAGE__.cacheRead, 5200000000 - 5000000000, '应用上报缓存应为宿主全量减网关');
+  assert.strictEqual(win.__MAGPIE_REPORTED_USAGE__.totalTokens, (700000000 - 600000000) + (40000000 - 30000000), '应用上报的输入+输出应写进 totalTokens');
+  // Magpie 的用量页把缓存读写算进 Token（本机今日 111M，其中 105M 是缓存）。
+  // 页面只报输入+输出时，「历史调用总数」的 Token 会比它自己的「今日」还小。
+  const helperStart = app.indexOf('function usageTokensWithCache(');
+  const helperEnd = app.indexOf('function mergeUsageSnapshot(', helperStart);
+  assert(helperStart > 0 && helperEnd > helperStart, 'page/app.js 里应能找到含缓存的 Token 口径函数');
+  const ctx3 = { console };
+  vm.createContext(ctx3);
+  vm.runInContext(app.slice(helperStart, helperEnd) + '\nthis.__api = { usageTokensWithCache };', ctx3);
+  assert.strictEqual(
+    ctx3.__api.usageTokensWithCache({ totalTokens: 38600000, cacheRead: 628800000 }),
+    667400000,
+    '含缓存的 Token 口径应为 输入+输出+缓存'
+  );
+  assert.strictEqual(ctx3.__api.usageTokensWithCache(null), 0, '没有用量记录时应为 0');
+  assert.ok(/usageTokensWithCache\(group\.usage\)/.test(app), '模型徽标必须用同一口径，否则总数与卡片对不上');
+  assert.ok(/usageTokensWithCache\(channelUsage\)/.test(app), '渠道子行必须用同一口径');
+  assert.ok(/usageTokensWithCache\(usageSummary\)/.test(app), '统计瓦片必须用同一口径');
 
   const s2 = app.indexOf('function isBillingEffective(');
   const e2 = app.indexOf('  // 8. 统计数据刷新', s2);

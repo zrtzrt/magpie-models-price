@@ -118,7 +118,7 @@
       modelPeaks = savedOpts.modelPeaks;
     }
   } catch (e) {}
-  let filter = "enabled";
+  let filter = "all";
   let selectedKind = "all"; // "all", "api", "subscription"
   let selectedPrice = "all"; // "all", "free", "paid", "unpriced"
   let defaultExpanded = false; // default collapsed; global buttons can override
@@ -199,7 +199,7 @@
         setTimeout(() => {
           if (pendingCalls.has(id)) {
             pendingCalls.delete(id);
-            reject(new Error("Host call timed out: " + method));
+            reject(new Error("Host call timed out:" + method));
           }
         }, 3000);
       });
@@ -654,6 +654,16 @@
   // the way magpie counts it (index.js, page-data.js). The page reads it before
   // usage:day, whose per-model list stops at twelve models per agent: that cap
   // is why the headline total and the sum of the cards disagreed.
+  // Magpie's own Usage page counts cache reads and writes into its token total
+  // (today: 111M, of which 105M is cache). Showing input+output only made this
+  // page's "total" smaller than its own "today" — a number no reader can trust.
+  // Every token figure the page prints goes through this, so the tile and the
+  // cards keep adding up to the same sum.
+  function usageTokensWithCache(entry) {
+    if (!entry) return 0;
+    return (Number(entry.totalTokens) || 0) + (Number(entry.cacheRead) || 0) + (Number(entry.cacheWrite) || 0);
+  }
+
   function mergeUsageSnapshot(snapshot) {
     if (!snapshot || typeof snapshot !== "object") return false;
     if (!snapshot.totalSummary || !snapshot.bareUsage) return false;
@@ -666,6 +676,8 @@
       cacheWrite: Number(t.cacheWrite) || 0,
       totalTokens: Number(t.totalTokens) || 0
     };
+    // 网关段的基准，留给 mergeLiveUsage 推导「应用上报 = 宿主全量 − 网关」。
+    window.__MAGPIE_GATEWAY_SUMMARY__ = { ...window.__MAGPIE_USAGE_SUMMARY__ };
     window.__MAGPIE_BARE_USAGE__ = { ...(snapshot.bareUsage || {}) };
     // 每个渠道自己的调用数也在这里：模型清单不再折叠调用日志（scanAll 不再
     // 解析 usage.jsonl），子行显示的数字只能来自这份快照。
@@ -676,8 +688,12 @@
     return true;
   }
 
-  function mergeLiveUsage(liveUsage) {
+  function mergeLiveUsage(liveUsage, opts = {}) {
     if (!liveUsage || typeof liveUsage !== "object") return;
+    // onlyReported keeps the snapshot's own gateway numbers: the host's list is
+    // per agent and stops at twelve models, so it can only add the calls the
+    // snapshot cannot see (an app reporting its own local sessions).
+    const onlyReported = opts.onlyReported === true;
     let summary = null;
     const modelMap = {};
 
@@ -728,10 +744,31 @@
         errors: Number(liveUsage.errors) || 0
       };
       usagePeriod = "all";
+      const reportedModels = { requests: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, cacheRead: 0, cacheWrite: 0 };
       for (const agent of liveUsage.agents) {
         for (const m of (agent && Array.isArray(agent.models) ? agent.models : [])) {
-          const key = String(m.model || m.id || "").toLowerCase();
-          if (!key) continue;
+          const rawKey = String(m.model || m.id || "").toLowerCase();
+          if (!rawKey) continue;
+          // 宿主把模型报成 "agy/gemini-3.8-flash" 这类「渠道/模型」；模型卡按裸
+          // 模型名索引，带前缀就永远匹配不到（Gemini 一直不显示用量的原因）。
+          const key = (rawKey.includes("/") ? rawKey.split("/").pop() : rawKey).replace(/-tiered$/, "");
+          // "Local session" is the host's name for usage an app reported itself:
+          // those calls never passed through the gateway, so usage.jsonl has no
+          // line for them and the snapshot cannot count them.
+          const reportedModel = String(m.provider || "") === "session-unknown";
+          // 有些应用上报会被宿主记到真实渠道名下（例如 Gemini CLI 的
+          // agy/gemini-3.8-flash）；快照里根本没有这个模型时，它同样是
+          // 「不经过网关」的用量，必须并进来，否则 Gemini 这类模型永远 0。
+          const inSnapshot = Object.prototype.hasOwnProperty.call(window.__MAGPIE_BARE_USAGE__ || {}, key);
+          if (reportedModel) {
+            reportedModels.requests += Number(m.calls) || 0;
+            reportedModels.inputTokens += Number(m.input) || 0;
+            reportedModels.outputTokens += Number(m.output) || 0;
+            reportedModels.totalTokens += (Number(m.input) || 0) + (Number(m.output) || 0);
+            reportedModels.cacheRead += Number(m.cacheRead) || 0;
+            reportedModels.cacheWrite += Number(m.cacheWrite) || 0;
+          }
+          if (onlyReported && !reportedModel && inSnapshot) continue;
           const entry = modelMap[key] || usageEntryFrom({});
           const cur = usageEntryFrom(m, entry.cacheRead);
           entry.requests += cur.requests;
@@ -742,6 +779,23 @@
           entry.totalTokens += cur.inputTokens + cur.outputTokens;
           modelMap[key] = entry;
         }
+      }
+      // 「应用上报」按宿主全量减网关快照推导：一部分上报会话会被宿主标成真实
+      // provider（而不是 session-unknown），只数 session-unknown 会少一截。
+      const gateway = window.__MAGPIE_GATEWAY_SUMMARY__;
+      if (gateway) {
+        const reportedInput = Math.max(0, input - (Number(gateway.inputTokens) || 0));
+        const reportedOutput = Math.max(0, output - (Number(gateway.outputTokens) || 0));
+        window.__MAGPIE_REPORTED_USAGE__ = {
+            requests: Math.max(0, (Number(liveUsage.calls) || 0) - (Number(gateway.requests) || 0)),
+            inputTokens: reportedInput,
+            outputTokens: reportedOutput,
+            totalTokens: reportedInput + reportedOutput,
+            cacheRead: Math.max(0, (Number(liveUsage.cacheRead) || 0) - (Number(gateway.cacheRead) || 0)),
+            cacheWrite: Math.max(0, (Number(liveUsage.cacheWrite) || 0) - (Number(gateway.cacheWrite) || 0))
+          };
+      } else {
+        window.__MAGPIE_REPORTED_USAGE__ = reportedModels;
       }
     }
 
@@ -761,10 +815,26 @@
       }
     }
     if (Object.keys(modelMap).length) {
-      window.__MAGPIE_BARE_USAGE__ = {
-        ...(window.__MAGPIE_BARE_USAGE__ || {}),
-        ...modelMap
-      };
+      const base = { ...(window.__MAGPIE_BARE_USAGE__ || {}) };
+      for (const [key, value] of Object.entries(modelMap)) {
+        // onlyReported 的值是「应用上报」增量：同一模型在快照里已有网关用量时
+        // 必须相加，直接覆盖会把卡片的网关部分冲掉（DeepSeek 变成 285M 的原因）。
+        if (!onlyReported || !base[key]) {
+          base[key] = value;
+          continue;
+        }
+        const prev = usageEntryFrom(base[key]);
+        base[key] = {
+          requests: prev.requests + value.requests,
+          inputTokens: prev.inputTokens + value.inputTokens,
+          outputTokens: prev.outputTokens + value.outputTokens,
+          cacheRead: prev.cacheRead + value.cacheRead,
+          cacheWrite: prev.cacheWrite + value.cacheWrite,
+          totalTokens: prev.totalTokens + value.totalTokens,
+          lastAt: value.lastAt || prev.lastAt
+        };
+      }
+      window.__MAGPIE_BARE_USAGE__ = base;
     }
   }
 
@@ -774,10 +844,22 @@
   // `node bin/magpie-models-price.js ui` 的独立 Web UI 里用，由 public/index.html 自己驱动），
   // 而插件页的 CSP 是 connect-src 'none'，任何 fetch 都会被拦下、只在控制台
   // 留一行 "Refused to connect"。所以这里没有任何服务探测，只有 magpie.read。
-  async function fetchLiveUsage() {
+  // The host read folds every local agent session too, so it is the expensive
+  // one: a page that awaited it on every 30 s tick would stall. Keep the last
+  // answer and race it against a short deadline; a slow read returns the cached
+  // one instead of blocking the render.
+  let hostUsageCache = null;
+  const HOST_USAGE_TTL_MS = 30000;
+  const HOST_USAGE_TIMEOUT_MS = 4000;
+
+  async function fetchLiveUsage(force = false) {
+    if (!force && hostUsageCache && Date.now() - hostUsageCache.at < HOST_USAGE_TTL_MS) {
+      return hostUsageCache.data;
+    }
     // 宿主 bridge：
-    // usage:day from:"all" 给全量历史；旧版 Magpie 没有这个 read 时退回 30 天 summary。
-    if (globalThis.magpie && typeof magpie.read === "function") {
+    // usage:day from:"all" 给全量历史（含应用上报）；旧版 Magpie 没有这个 read 时退回 30 天 summary。
+    if (!(globalThis.magpie && typeof magpie.read === "function")) return null;
+    const read = (async () => {
       try {
         const all = await magpie.read("usage:day", { from: "all" });
         if (all && typeof all === "object" && typeof all.calls === "number") return all;
@@ -789,8 +871,27 @@
       } catch (e) {
         console.warn("Failed to read usage:summary:", e);
       }
+      return null;
+    })();
+    // 第一次没有旧答案可退回：等它读完，首屏才是全量口径。
+    if (!hostUsageCache) {
+      const data = await read;
+      if (data) hostUsageCache = { at: Date.now(), data };
+      return data;
     }
-    return null;
+    const timed = await Promise.race([
+      read,
+      new Promise((resolve) => setTimeout(() => resolve(undefined), HOST_USAGE_TIMEOUT_MS))
+    ]);
+    if (timed === undefined) {
+      // 慢读还在跑：让它跑完回填缓存，下一次刷新就能拿到新值。
+      read.then((data) => {
+        if (data) hostUsageCache = { at: Date.now(), data };
+      });
+      return hostUsageCache.data;
+    }
+    hostUsageCache = { at: Date.now(), data: timed };
+    return timed;
   }
 
   async function syncLiveMagpieData(isManual = false) {
@@ -829,18 +930,29 @@
       // 实时用量统计：浏览器走本地服务，Magpie 窗口走 bridge。
       // 以前只放在 if (globalThis.magpie) 里，独立打开的 Web UI 永远不刷新。
       //
-      // 顺序是有意的：先读宿主写的全量快照（usage-data.js），它和 Magpie 用量页
-      // 同一口径、不截断模型；只有拿不到时才退回 usage:day —— 那个 read 每个 agent
-      // 只列 12 个模型，按它求和永远对不上它自己给的总数。
+      // 两个来源一起读：
+      //  - 快照（usage-data.js）只有网关日志，但有渠道明细、且不截断模型；
+      //  - 宿主 usage:day 是全量口径，含应用上报（不经过 magpie 的本地会话），
+      //    但每个 agent 只列 12 个模型。
+      // 先合并快照，再合并宿主：宿主的全量总数覆盖瓦片，模型明细只补快照
+      // 看不到的那部分（provider = session-unknown）。
       try {
-        const ok = await loadScript("usage-data.js", 3000);
-        if (ok && mergeUsageSnapshot(window.__MAGPIE_USAGE_DATA__)) {
-          // the snapshot is the whole story; nothing to merge from usage:day
-        } else {
-          const liveUsage = await fetchLiveUsage();
-          if (liveUsage && typeof liveUsage === "object") {
-            mergeLiveUsage(liveUsage);
-          }
+        const [snapOk, liveUsage] = await Promise.all([
+          (async () => {
+            // The snapshot is the gateway baseline: without it the host's
+            // twelve-model cap makes the rows and the 「应用上报」 split wrong.
+            let ok = await loadScript("usage-data.js", 8000);
+            if (!ok) {
+              await new Promise((resolve) => setTimeout(resolve, 1200));
+              ok = await loadScript("usage-data.js", 8000);
+            }
+            return ok;
+          })(),
+          fetchLiveUsage(isManual)
+        ]);
+        const fromSnapshot = snapOk && mergeUsageSnapshot(window.__MAGPIE_USAGE_DATA__);
+        if (liveUsage && typeof liveUsage === "object") {
+          mergeLiveUsage(liveUsage, { onlyReported: !!fromSnapshot });
         }
       } catch (e) {
         console.warn("Failed to read live usage:", e);
@@ -903,14 +1015,14 @@
       if (!map.has(groupKey)) {
         map.set(groupKey, {
           bare: groupKey,
-          name: (item.name && item.name !== item.model && !item.name.includes('-control')) ? item.name : (item.matched?.name || groupKey),
+          name: (item.name && item.name !== "-" && item.name !== item.model && !item.name.includes('-control')) ? item.name : (item.matched?.name || groupKey),
           matched: item.matched,
           usage: emptyUsage(),
           items: []
         });
       }
       const g = map.get(groupKey);
-      if ((!g.name || g.name === groupKey) && item.name && item.name !== item.model && !item.name.includes('-control')) {
+      if ((!g.name || g.name === groupKey) && item.name && item.name !== "-" && item.name !== item.model && !item.name.includes('-control')) {
         g.name = item.name;
       }
       if (!g.matched && item.matched) {
@@ -1068,6 +1180,21 @@
 
   // 4. 供应商图标获取辅助函数 (基于 page/icons.js 官方资源与生成式彩色图标降级)
   function getProviderIconHtml(providerId, providerName, providerIcon) {
+    // 先按供应商 id 取随包图标：Magpie 注入的 provider 图标会随版本变化，
+    // 直接用它会让同一模型在不同 Magpie 版本里换图标（npm 风格白块、空白图标）。
+    const bundled = window.ICONS || {};
+    const pid = String(providerId || "").toLowerCase();
+    const bundledKey = /workbuddy/.test(pid) ? "workbuddy"
+      : /trae/.test(pid) ? "trae-cn"
+      : /opencode|zen/.test(pid) ? "opencode"
+      : /qwen/.test(pid) ? "qwenwork"
+      : /gemini/.test(pid) ? "gemini"
+      : /deepseek|dsh/.test(pid) ? "deepseek"
+      : /mclaw/.test(pid) ? "mclaw"
+      : /agy|antigravity/.test(pid) ? "antigravity"
+      : /codex/.test(pid) ? "codex"
+      : null;
+    if (bundledKey && bundled[bundledKey]) return bundled[bundledKey];
     if (typeof window.getIconSvg === "function") {
       const svg = window.getIconSvg(providerIcon || providerId, providerId);
       if (svg && !svg.includes("M8 2.2 13.2 5.1v5.8L8 13.8")) return svg;
@@ -1143,7 +1270,7 @@
       bar.className = "peak-status-bar is-offpeak";
       text.textContent = t("offpeak_badge_live");
     }
-    if (time) time.textContent = "本地 " + localTimeString(now);
+    if (time) time.textContent = "本地" + localTimeString(now);
   }
 
   function editingPeakRate() {
@@ -1316,10 +1443,37 @@
     if (item.currentPrice && !item.isUnpriced) {
       return {
         type: "current",
-        text: item.currentPrice
+        text: item.currentPrice,
+        cost: parseCustomPriceText(item.currentPrice)
       };
     }
     return null;
+  }
+
+  // models-data 里的 currentPrice 是英文串 "Custom: $x/$y in/out (cache: $a/$b)"。
+  // 页面按语言重新排版，避免在中文界面里显示英文价签，也避免把 $0 价涂成绿色。
+  function parseCustomPriceText(text) {
+    const m = String(text || "").match(/^Custom: \$([0-9.]+)\/\$([0-9.]+) in\/out \(cache: \$([0-9.]+)\/\$([0-9.]+)\)$/);
+    if (!m) return null;
+    return { input: Number(m[1]), output: Number(m[2]), cache_read: Number(m[3]), cache_write: Number(m[4]) };
+  }
+
+  function renderCurrentPrice(priceSummary, repPrice) {
+    const mainRate = document.createElement("span");
+    mainRate.className = "main-rate";
+    const subCache = document.createElement("span");
+    subCache.className = "sub-cache";
+    const cost = repPrice.cost;
+    if (cost) {
+      const zero = !cost.input && !cost.output && !cost.cache_read && !cost.cache_write;
+      mainRate.textContent = t("badge_has_custom") + " $" + cost.input + " / $" + cost.output;
+      mainRate.style.color = zero ? "var(--muted)" : "var(--accent)";
+      subCache.textContent = t("cache_label") + " $" + cost.cache_read + "/$" + cost.cache_write;
+    } else {
+      mainRate.style.color = "var(--muted)";
+      mainRate.textContent = repPrice.text;
+    }
+    priceSummary.append(mainRate, subCache);
   }
 
   function renderModeUI() {
@@ -1368,8 +1522,8 @@
     // 之前用 rawModels.length 是渠道条目数，和上面的卡片数对不上，看着像数据丢了。
     const groupCount = buildModelGroups(rawModels).length;
     const allLabel = isZh
-      ? `🏢 ${t("provider_filter_all")} (${provMap.size} 厂商 / ${groupCount} 模型)`
-      : `🏢 ${t("provider_filter_all")} (${provMap.size} providers / ${groupCount} models)`;
+      ? `${t("provider_filter_all")} (${provMap.size} 厂商 / ${groupCount} 模型)`
+      : `${t("provider_filter_all")} (${provMap.size} providers / ${groupCount} models)`;
     optAll.textContent = allLabel;
     select.appendChild(optAll);
 
@@ -1446,6 +1600,10 @@
     }
 
     const usageSummary = window.__MAGPIE_USAGE_SUMMARY__ || { requests: 0, totalTokens: 0 };
+    const cacheTokens = (Number(usageSummary.cacheRead) || 0) + (Number(usageSummary.cacheWrite) || 0);
+    const tokensWithCache = usageTokensWithCache(usageSummary);
+    const reported = window.__MAGPIE_REPORTED_USAGE__ || null;
+    const reportedTokens = reported ? usageTokensWithCache(reported) : 0;
 
     if ($("stat-total")) $("stat-total").textContent = totalModels;
     if ($("stat-enabled")) $("stat-enabled").textContent = enabledGroupsCount;
@@ -1453,22 +1611,36 @@
     if ($("stat-priced")) $("stat-priced").textContent = pricedCount;
     if ($("stat-priced-sub")) {
       const pricedLabel = globalMode === "api-only" ? "tile_priced_s_api" : "tile_priced_s";
-      $("stat-priced-sub").textContent = freeCount > 0
+      // 瓦片只有一格宽：副行只留口径，免费模型的数量放进 tooltip。
+      $("stat-priced-sub").textContent = t(pricedLabel);
+      $("stat-priced-sub").title = freeCount > 0
         ? `${t(pricedLabel)} · ${t("stat_free_note")} ${freeCount}`
         : t(pricedLabel);
     }
     if ($("stat-custom")) $("stat-custom").textContent = customCount;
     if ($("stat-unpriced")) $("stat-unpriced").textContent = unpricedCount;
-    if ($("stat-usage")) $("stat-usage").textContent = formatNumber(usageSummary.requests);
+    if ($("stat-usage")) {
+      $("stat-usage").textContent = formatNumber(usageSummary.requests);
+      $("stat-usage").title = t("usage_scope_hint");
+    }
     if ($("stat-usage-sub")) {
       // The calls that named no usable model are still in the total, and the
       // cards cannot show them: say so, rather than leave a gap the reader has
       // to guess at (the gap used to be invisible, and large).
       const unattributed = Number(window.__MAGPIE_USAGE_UNATTRIBUTED__) || 0;
-      const base = `${formatTokens(usageSummary.totalTokens)} Tokens`;
-      $("stat-usage-sub").textContent = unattributed > 0
-        ? `${base} · ${t("usage_unattributed").replace("{n}", formatNumber(unattributed))}`
-        : base;
+      const parts = [`${formatTokens(tokensWithCache)} Tokens`];
+      if (reportedTokens > 0) parts.push(t("usage_reported").replace("{t}", formatTokens(reportedTokens)));
+      $("stat-usage-sub").textContent = parts.join("·");
+      // The tile is narrow: the cache figure and the counting rule live in the
+      // tooltip, or the line would end in an ellipsis on a 120px tile.
+      $("stat-usage-sub").title = [
+        t("usage_scope_hint"),
+        reportedTokens > 0
+          ? t("usage_reported_detail").replace("{n}", formatNumber(reported.requests)).replace("{t}", formatTokens(reportedTokens))
+          : "",
+        unattributed > 0 ? t("usage_unattributed").replace("{n}", formatNumber(unattributed)) : "",
+        cacheTokens > 0 ? t("usage_cache_note").replace("{n}", formatTokens(cacheTokens)) : ""
+      ].filter(Boolean).join("\n");
     }
     if ($("stat-usage-k")) {
       $("stat-usage-k").textContent = usagePeriod === "all" ? t("tile_usage_k") : t("tile_usage_k_30d");
@@ -1672,7 +1844,7 @@
         const groupRate = peakRateFor(groupPeakItem);
         const offPeakTag = document.createElement("button");
         offPeakTag.type = "button";
-        offPeakTag.className = "badge-peak-toggle" + (on ? " is-on" : " is-off");
+        offPeakTag.className = "badge-peak-toggle " + (on ? "is-on" : "is-off");
         offPeakTag.textContent = t("peak_family_badge", { factor: groupRate });
         offPeakTag.title = t(on ? "toast_peak_on" : "toast_peak_off", { model: groupFamily.key, factor: groupRate });
         offPeakTag.addEventListener("click", (e) => {
@@ -1689,7 +1861,7 @@
 
       const namesDiv = document.createElement("div");
       namesDiv.className = "provider-names-text";
-      namesDiv.textContent = Array.from(seenProviders.values()).map(p => p.name).join(" · ");
+      namesDiv.textContent = Array.from(seenProviders.values()).map(p => p.name).join("·");
 
       titleBlock.append(nameRow, namesDiv);
       leftDiv.append(stackDiv, titleBlock);
@@ -1702,9 +1874,14 @@
       if (group.usage && group.usage.requests > 0) {
         const usagePill = document.createElement("div");
         usagePill.className = "usage-pill";
-        usagePill.title = `历史调用: ${formatNumber(group.usage.requests)} 次\n输入: ${formatTokens(group.usage.inputTokens)} Tokens\n输出: ${formatTokens(group.usage.outputTokens)} Tokens\n缓存: ${formatTokens(group.usage.cacheRead)} Tokens`;
-        const labelText = group.usage.totalTokens > 0
-          ? `${formatTokens(group.usage.totalTokens)} (${formatNumber(group.usage.requests)}次)`
+        const groupTokens = usageTokensWithCache(group.usage);
+        usagePill.title = t("usage_pill_title")
+          .replace("{calls}", formatNumber(group.usage.requests))
+          .replace("{in}", formatTokens(group.usage.inputTokens))
+          .replace("{out}", formatTokens(group.usage.outputTokens))
+          .replace("{cache}", formatTokens(group.usage.cacheRead));
+        const labelText = groupTokens > 0
+          ? `${formatTokens(groupTokens)} (${formatNumber(group.usage.requests)}次)`
           : `${formatNumber(group.usage.requests)}次`;
         usagePill.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg><span>${labelText}</span>`;
         rightDiv.appendChild(usagePill);
@@ -1775,7 +1952,7 @@
 
             const subCache = document.createElement("span");
             subCache.className = "sub-cache";
-            const apiText = apiPrice && typeof apiPrice.input === "number" ? ` · API $${apiPrice.input}/$${apiPrice.output}` : "";
+            const apiText = apiPrice && typeof apiPrice.input === "number" ? `· API $${apiPrice.input}/$${apiPrice.output}` : "";
             subCache.innerHTML = `<span style="color: var(--green); font-weight: 500;">${escapeHtml(t("active_sub_channels_free", "当前启用渠道免 API 费"))}</span>${apiText}`;
             priceSummary.append(mainRate, subCache);
           } else {
@@ -1811,11 +1988,7 @@
             }
             priceSummary.append(mainRate, subCache);
           } else if (repPrice && repPrice.type === "current") {
-            const curRate = document.createElement("span");
-            curRate.className = "main-rate";
-            curRate.style.color = "var(--green)";
-            curRate.textContent = repPrice.text;
-            priceSummary.append(curRate);
+            renderCurrentPrice(priceSummary, repPrice);
           } else {
             renderUnpricedBadge();
           }
@@ -1836,11 +2009,7 @@
           }
           priceSummary.append(mainRate, subCache);
         } else if (repPrice && repPrice.type === "current") {
-          const curRate = document.createElement("span");
-          curRate.className = "main-rate";
-          curRate.style.color = "var(--green)";
-          curRate.textContent = repPrice.text;
-          priceSummary.append(curRate);
+          renderCurrentPrice(priceSummary, repPrice);
         } else {
           renderUnpricedBadge();
         }
@@ -1857,7 +2026,7 @@
       // Expand toggle badge/button
       const toggleBtn = document.createElement("button");
       toggleBtn.type = "button";
-      toggleBtn.className = "expand-toggle" + (hasCustom ? " is-custom" : "");
+      toggleBtn.className = "expand-toggle" + (hasCustom ? " is-custom" : "") + (isExpanded ? " is-expanded" : "");
       const provCount = group.items.length;
       if (isExpanded) {
         toggleBtn.textContent = t("collapse_providers");
@@ -1885,15 +2054,13 @@
 
         // Optional quick action bar for group-level wildcard pricing
         const topBar = document.createElement("div");
-        topBar.style.cssText = "display: flex; align-items: center; justify-content: space-between; padding-bottom: 6px; border-bottom: 1px solid var(--line-2); font-size: 11px; color: var(--muted);";
-        topBar.innerHTML = `<span>${escapeHtml(t("channel_title"))} (${group.items.length})</span>`;
+        topBar.className = "expand-topbar";
+        topBar.innerHTML = `<span class="expand-topbar-title">${escapeHtml(t("channel_title"))} (${group.items.length})</span>`;
 
         const btnWildcardEdit = document.createElement("button");
         btnWildcardEdit.type = "button";
-        btnWildcardEdit.className = "btn btn-small";
-        btnWildcardEdit.style.fontSize = "11px";
-        btnWildcardEdit.style.padding = "2px 8px";
-        btnWildcardEdit.textContent = wildcardCustom ? `★ ${t("scope_wildcard")}: $${wildcardCustom.input}/$${wildcardCustom.output}` : `+ ${t("scope_wildcard")} (*/${group.bare})`;
+        btnWildcardEdit.className = "btn btn-small btn-wildcard-group" + (wildcardCustom ? " is-custom" : "");
+        btnWildcardEdit.textContent = wildcardCustom ? `${t("scope_wildcard")}: $${wildcardCustom.input}/$${wildcardCustom.output}` : `+ ${t("scope_wildcard")} (*/${group.bare})`;
         btnWildcardEdit.addEventListener("click", (e) => {
           e.stopPropagation();
           openEditModal(group.items[0], "wildcard");
@@ -1913,27 +2080,34 @@
           pIcon.title = item.providerName || item.provider || "Channel";
           pIcon.innerHTML = getProviderIconHtml(item.provider, item.providerName, item.providerIcon);
 
+          const infoBlock = document.createElement("div");
+          infoBlock.className = "subrow-info";
+
+          const metaRow = document.createElement("div");
+          metaRow.className = "subrow-meta-row";
+
           const provName = document.createElement("span");
           provName.className = "subrow-pname";
           provName.textContent = item.providerName || item.provider || "Channel";
 
-          const modelIdSpan = document.createElement("span");
-          modelIdSpan.className = "subrow-model-id";
-          modelIdSpan.textContent = item.model;
-
-          // Status Badge: 🟢 已启用 / ⚪ 已停用
+          // Status Badge: 已启用 / 已停用
           const statusBadge = document.createElement("span");
           statusBadge.className = "badge-status " + (item.enabled ? "status-on" : "status-off");
           statusBadge.textContent = item.enabled ? t("badge_status_enabled") : t("badge_status_disabled");
 
           const isSub = item.providerKind === "subscription";
           const kindBadge = document.createElement("span");
-          kindBadge.style.cssText = isSub
-            ? "font-size: 10px; color: var(--muted); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px;"
-            : "font-size: 10px; color: var(--accent); border: 1px solid var(--accent); border-radius: 3px; padding: 0 4px;";
+          kindBadge.className = "badge-kind " + (isSub ? "kind-sub" : "kind-api");
           kindBadge.textContent = isSub ? t("badge_subscription") : t("badge_paid_api");
 
-          rowLeft.append(pIcon, provName, modelIdSpan, statusBadge, kindBadge);
+          metaRow.append(provName, statusBadge, kindBadge);
+
+          const modelIdSpan = document.createElement("div");
+          modelIdSpan.className = "subrow-model-id";
+          modelIdSpan.textContent = item.model;
+
+          infoBlock.append(metaRow, modelIdSpan);
+          rowLeft.append(pIcon, infoBlock);
 
           const rowRight = document.createElement("div");
           rowRight.className = "subrow-right";
@@ -1942,9 +2116,14 @@
           if (channelUsage && channelUsage.requests > 0) {
             const subUsage = document.createElement("span");
             subUsage.className = "subrow-usage";
-            subUsage.title = `历史调用: ${formatNumber(channelUsage.requests)} 次\n输入: ${formatTokens(channelUsage.inputTokens)} Tokens\n输出: ${formatTokens(channelUsage.outputTokens)} Tokens\n缓存: ${formatTokens(channelUsage.cacheRead)} Tokens`;
-            const subLabel = channelUsage.totalTokens > 0
-              ? `${formatTokens(channelUsage.totalTokens)} (${formatNumber(channelUsage.requests)}次)`
+            const channelTokens = usageTokensWithCache(channelUsage);
+            subUsage.title = t("usage_pill_title")
+              .replace("{calls}", formatNumber(channelUsage.requests))
+              .replace("{in}", formatTokens(channelUsage.inputTokens))
+              .replace("{out}", formatTokens(channelUsage.outputTokens))
+              .replace("{cache}", formatTokens(channelUsage.cacheRead));
+            const subLabel = channelTokens > 0
+              ? `${formatTokens(channelTokens)} (${formatNumber(channelUsage.requests)}次)`
               : `${formatNumber(channelUsage.requests)}次`;
             subUsage.textContent = subLabel;
             rowRight.appendChild(subUsage);
@@ -1956,7 +2135,7 @@
           const itemPrice = getModelPrice(item);
           if (globalMode === "api-only" && item.providerKind === "subscription" && !customPrices[item.model]) {
             const orig = item.matched?.cost;
-            const origStr = orig ? `<span class="rate-del" style="font-size: 10.5px; color: var(--faint); text-decoration: line-through; margin-left: 5px;" title="${escapeHtml(t("market_price_prefix", "公价"))}">${escapeHtml(t("market_price_prefix", "公价"))} $${orig.input}/$${orig.output}</span>` : "";
+            const origStr = orig ? `<span class="rate-del" style="font-size: 10.5px; color: var(--faint); text-decoration: line-through; margin-left: 5px;" title="${escapeHtml(t("market_price_prefix","公价"))}">${escapeHtml(t("market_price_prefix", "公价"))} $${orig.input}/$${orig.output}</span>` : "";
             priceSpan.innerHTML = `<span class="rate-zero" style="color: var(--green); font-weight: 600;">$0.00 / 1M</span> <span style="font-size: 11px; color: var(--muted); margin-left: 2px;">(${escapeHtml(t("badge_sub_free", "免额外API费"))})</span>${origStr}`;
           } else if (itemPrice && (itemPrice.type === "custom" || itemPrice.type === "matched")) {
             const hasItemSpecificCustom = !!customPrices[item.model];
@@ -1969,7 +2148,7 @@
               badgeHtml = `<span class="badge-tag badge-custom" style="font-size: 10px;">${escapeHtml(t("scope_wildcard_badge"))}</span>`;
             }
             if (globalMode === "api-only" && item.providerKind === "api") {
-              badgeHtml += ` <span style="font-size: 9.5px; color: var(--accent); border: 1px solid var(--accent); border-radius: 3px; padding: 0 3px; margin-left: 3px;">${escapeHtml(t("paid_api_badge", "按量 API"))}</span>`;
+              badgeHtml += `<span style="font-size: 9.5px; color: var(--accent); border: 1px solid var(--accent); border-radius: 3px; padding: 0 3px; margin-left: 3px;">${escapeHtml(t("paid_api_badge", "按量 API"))}</span>`;
             }
 
             priceSpan.innerHTML = `$${itemPrice.input} / $${itemPrice.output} ${badgeHtml}`;
@@ -1978,6 +2157,9 @@
           } else {
             priceSpan.innerHTML = `<span class="badge-tag badge-unpriced">${escapeHtml(t("badge_unpriced"))}</span>`;
           }
+
+          const actionsWrap = document.createElement("div");
+          actionsWrap.className = "subrow-actions";
 
           const btnEdit = document.createElement("button");
           btnEdit.type = "button";
@@ -1988,22 +2170,22 @@
             e.stopPropagation();
             openEditModal(item, "specific");
           });
-
-          rowRight.append(priceSpan, btnEdit);
+          actionsWrap.appendChild(btnEdit);
 
           const hasDirectCustom = !!customPrices[item.model];
           if (hasDirectCustom) {
             const btnReset = document.createElement("button");
             btnReset.type = "button";
-            btnReset.className = "btn btn-small";
-            btnReset.style.color = "var(--red)";
+            btnReset.className = "btn btn-small btn-reset-price";
             btnReset.textContent = t("btn_reset");
             btnReset.addEventListener("click", (e) => {
               e.stopPropagation();
               resetModelPrice(item.model);
             });
-            rowRight.appendChild(btnReset);
+            actionsWrap.appendChild(btnReset);
           }
+
+          rowRight.append(priceSpan, actionsWrap);
 
           subrow.append(rowLeft, rowRight);
           expandBody.appendChild(subrow);
@@ -2022,7 +2204,7 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
+      .replace(/"/g,"&quot;")
       .replace(/'/g, "&#039;");
   }
 
@@ -2035,7 +2217,7 @@
     editingPeakKey = family ? family.key : null;
     editingPeakWindows = config ? copyPeakWindows(config.windows) : [];
     if ($("peak-hint")) $("peak-hint").hidden = !family;
-    if ($("peak-editor-model")) $("peak-editor-model").textContent = family ? "· " + family.key : "";
+    if ($("peak-editor-model")) $("peak-editor-model").textContent = family ? "·" + family.key : "";
     const toggle = $("peak-model-toggle");
     if (toggle) toggle.checked = !!(config && config.enabled);
     const rate = $("peak-rate");
@@ -2237,7 +2419,7 @@
     const prefix = hourly && peakInputMode === "peak"
       ? t("toast_rate_saved_peak", { key: targetKey, stored: `$${priceObj.input}/$${priceObj.output}`, factor: modalPeakRate })
       : t("toast_rate_saved", { key: targetKey });
-    showToast(verified ? prefix + " · " + verified : prefix);
+    showToast(verified ? prefix + "·" + verified : prefix);
   }
 
   async function resetModelPrice(model) {

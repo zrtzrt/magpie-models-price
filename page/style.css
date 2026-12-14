@@ -73,10 +73,7 @@ body[data-theme="light"],
 
 /* 核心画布与根视口设置 - 完美适配深色与浅色模式，根除背景穿透与白边 */
 html {
-  min-width: 100%;
-  width: 100%;
   min-height: 100%;
-  height: 100%;
   background: var(--bg);
   background-color: var(--bg) !important;
   color-scheme: dark;
@@ -95,8 +92,6 @@ body[data-theme="light"] {
 
 body {
   margin: 0;
-  min-width: 100%;
-  width: 100%;
   min-height: 100%;
   box-sizing: border-box;
   background: var(--bg);
@@ -106,7 +101,7 @@ body {
   font-size: 13px;
   line-height: 1.45;
   padding: 16px 20px 32px;
-  overflow-x: hidden;
+  overflow-x: clip;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -1756,7 +1751,52 @@ h1 {
   gap: 8px;
 }
 
-/* 页面主体永不出现横向滚动条 */
-html, body {
-  overflow-x: hidden;
+/* 页面主体永不出现横向滚动条，且不产生双滚动容器 */
+body {
+  overflow-x: clip;
+}
+
+/* 统一透明轨道细滚动条（消除 WebKit iframe 默认白色轨道白边） */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.30);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.54);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+html[data-theme="light"] ::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.22);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+html[data-theme="light"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.40);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+@supports (-moz-appearance: none) {
+  html,
+  body,
+  .modal {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.36) transparent;
+  }
 }

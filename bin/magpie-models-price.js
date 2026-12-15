@@ -179,7 +179,9 @@ function runMode(args) {
 function runMatchPublic(args) {
   const dry = args.includes('--dry-run');
   const report = matcher.scanAll({ readUsage: true });
-  const unpriced = report.filter((r) => r.isUnpriced && r.matched);
+  // 未定价的进旧口径；已匹配到付费公价但 settings 里缺键的也补（价格页有价、
+  // 用量页费用为 0 正是因为缺键）。已有键（含显式 $0）不覆盖。
+  const unpriced = matcher.publicPriceCandidates(report);
   if (!unpriced.length) {
     console.log('当前没有需要同步的未定价模型。');
     return;
@@ -252,7 +254,7 @@ async function main() {
   console.log('  doctor              检查配置目录与页面数据');
   console.log('  list                列出未定价模型与可匹配价格');
   console.log('  mode <api-only|all> 切换页面统计口径');
-  console.log('  match-public        把 models.dev 公价应用到未定价模型');
+  console.log('  match-public        把 models.dev 公价应用到未定价/设置缺价的模型');
   console.log('  set/reset <model>   直接设置或清除模型价格');
   console.log('  ui [--port=N]       打开独立网页控制台（端口被占用时自动顺延到空闲端口）');
 }

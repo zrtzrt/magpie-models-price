@@ -2830,14 +2830,8 @@
   // 时段编辑器里的星期缩写（弹窗与旧版共用）
   const RATE_WEEK = ["日", "一", "二", "三", "四", "五", "六"];
 
-  // 静态基准数据里的免费模型也要按同族付费公价计价。
-  // 没有 Magpie bridge（独立 Web / 冷启动）时只有静态数据，不跑这一步的话
-  // hy4flash-free 这类模型会一直显示 $0/$0。
-  try {
-    applyFreeEquivalentPricing();
-  } catch (e) {
-    console.warn("applyFreeEquivalentPricing failed:", e);
-  }
+  // 免费变体的同族付费等价价由 matcher 在生成数据时给出（去 -free 后的付费候选），
+  // 页面 getModelPrice 直接用 matched.cost，不再需要运行时补算。
 
   // 初始渲染
   updatePeakStatusBar();

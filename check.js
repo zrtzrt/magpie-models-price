@@ -42,6 +42,39 @@ const m3 = matcher.matchModel('antigravity/gemini-3.8-flash-tiered', catalog);
 assert(m3 !== null && m3.match.provider === 'google', 'Gemini 应精准匹配到 google');
 console.log('   ✓ Gemini 匹配成功 ->', m3.match.provider + '/' + m3.match.model);
 
+// 免费变体优先同族付费公价：muse-ember-1.1-free 若先精确命中渠道零价条目会短路，
+// 页面显示 $0/$0（上游 meta/muse-ember-1.1 是 $0.07/$0.35）。
+const museCatalog = [
+  { provider: 'opencode-go', model: 'muse-ember-1.1-free', name: 'Muse Ember 1.1 Free', cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 } },
+  { provider: 'meta', model: 'muse-ember-1.1', name: 'Muse Ember 1.1', cost: { input: 0.07, output: 0.35, cache_read: 0.002, cache_write: 0 } }
+];
+const m4 = matcher.matchModel('opencode-zen-2/muse-ember-1.1-free', museCatalog);
+assert(m4 !== null && m4.match.provider === 'meta' && m4.match.cost.input === 0.07 && m4.match.cost.output === 0.35, 'Muse Ember 1.1 Free 应按同族付费公价(meta $0.07/$0.35)计价，不应被渠道零价条目短路');
+console.log('   ✓ Muse Ember 1.1 Free 按付费公价匹配 ->', m4.match.provider + '/' + m4.match.model, '$' + m4.match.cost.input + '/$' + m4.match.cost.output);
+
+// 没有付费同族候选的真免费模型仍保持零价，不误配。
+const m5 = matcher.matchModel('opencode-zen-free/muse-ember-1.1-free', [museCatalog[0]]);
+assert(m5 !== null && m5.match.cost.input === 0 && m5.match.cost.output === 0, '只有零价条目时免费模型应保持 $0');
+console.log('   ✓ 真免费模型(无付费同族)保持零价 ->', m5.match.provider + '/' + m5.match.model);
+
+// 补价候选:页面有匹配价但 settings 缺键的模型用量费用会是 $0(match-public 与
+// 宿主 tick 共用此判定)。已有键(含显式 $0)绝不覆盖;旧口径 isUnpriced 照常入选。
+const candPrices = {
+  'explicit/zero-model': { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+  'priced/model': { input: 1, output: 2, cache_read: 0, cache_write: 0 },
+  'wild/free': { input: 0, output: 0, cache_read: 0, cache_write: 0 }
+};
+const candModels = matcher.publicPriceCandidates([
+  { model: 'opencode-zen-2/muse-ember-1.1-free', isUnpriced: false, matched: { cost: { input: 0.07, output: 0.35, cache_read: 0.002, cache_write: 0 } } },
+  { model: 'explicit/zero-model', isUnpriced: false, matched: { cost: { input: 1, output: 1, cache_read: 0, cache_write: 0 } } },
+  { model: 'priced/model', isUnpriced: false, matched: { cost: { input: 1, output: 1, cache_read: 0, cache_write: 0 } } },
+  { model: 'wild/free', isUnpriced: false, matched: { cost: { input: 0.5, output: 1, cache_read: 0, cache_write: 0 } } },
+  { model: 'old/unpriced-model', isUnpriced: true, matched: { cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 } } },
+  { model: 'no/match', isUnpriced: true, matched: null }
+], candPrices).map((i) => i.model);
+assert.deepStrictEqual(candModels, ['opencode-zen-2/muse-ember-1.1-free', 'old/unpriced-model'], '补价候选应只含 settings 缺键且有匹配价的模型');
+console.log('   ✓ 补价候选判定通过 ->', candModels.join(', '));
+
 // 4. 验证定价状态检测
 console.log('4. 测试定价状态检测...');
 const statuses = matcher.getPricingStatus([

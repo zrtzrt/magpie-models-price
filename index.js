@@ -46,6 +46,7 @@ const TICK_MS = Number(process.env.MAGPIE_MODELS_PRICE_TICK_MS) || 2000;
 
 let timer = null;
 let lastSignature = '';
+let lastPublicApplyMtime = 0;
 let lastStatus = null;
 let lastTick = null;       // the last tick's own findings, without the build's
 let lastBuild = null;      // the last result the worker reported
@@ -250,6 +251,34 @@ function tick() {
     });
   }
   requestBuild(false);
+  // 补价:扫描已匹配到公价、但 settings.json 里还没有键的模型。价格页有价
+  // 只证明匹配到了公价;用量页费用按 settings 现算,缺键就是 $0。只补缺失
+  // 键,已有价(含显式 $0)不覆盖;api-only 模式不给订阅渠道补。快照文件没变
+  // 时只做一次 stat,不重复解析;失败不影响 tick 其它职责,下轮重试。
+  try {
+    const st = fs.statSync(MODELS_FILE);
+    if (st.mtimeMs !== lastPublicApplyMtime) {
+      const text = fs.readFileSync(MODELS_FILE, 'utf8');
+      const begin = text.indexOf('= ') + 2;
+      const items = JSON.parse(text.slice(begin, text.lastIndexOf('];') + 1));
+      const opts = matcher.readPluginOptions(SELF_ROOT) || {};
+      const apiOnly = opts.mode === 'api-only';
+      const cands = matcher.publicPriceCandidates(items, matcher.getCustomPrices())
+        .filter((it) => !(apiOnly && it.providerKind === 'subscription'));
+      if (cands.length) {
+        const additions = {};
+        for (const it of cands) {
+          const c = it.matched.cost || {};
+          additions[it.model] = {
+            input: +c.input || 0, output: +c.output || 0,
+            cache_read: +c.cache_read || 0, cache_write: +c.cache_write || 0
+          };
+        }
+        matcher.applyPriceChanges(additions, []);
+      }
+      lastPublicApplyMtime = st.mtimeMs;
+    }
+  } catch (error) { /* 数据文件正在重建或暂不可读:下个 tick 再试 */ }
   const tickState = { applies: status.applies, error: status.error, verify: null, appliedToken: '' };
   // What settings.json actually holds for the prices the page saved: the page
   // says 'saved', this says whether magpie bills that price.

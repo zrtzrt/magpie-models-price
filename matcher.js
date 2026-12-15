@@ -845,6 +845,17 @@ function matchModel(target, catalog) {
 
   const exactHit = pickBest(exactCandidates);
   if (exactHit) {
+    // 免费变体（如 muse-ember-1.1-free）会先精确命中渠道的零价条目并短路，
+    // 永远看不到去 -free 后的付费公价，页面上就成了 $0/$0。零价精确命中且
+    // 名称被清洗过（去掉了 -free 等后缀）时，优先按同族付费公价计价；
+    // 没有付费候选的真免费模型仍保持零价。
+    const exactZero = !(exactHit.cost.input > 0 || exactHit.cost.output > 0);
+    if (exactZero && cleaned !== bare) {
+      const paidHit = pickBest(cleanedCandidates.filter(c => c.cost.input > 0 || c.cost.output > 0));
+      if (paidHit) {
+        return { match: paidHit, confidence: 'high', reason: '免费变体按同族付费公价计价 (' + paidHit.provider + ')' };
+      }
+    }
     return { match: exactHit, confidence: 'exact', reason: isOfficialMaker(exactHit.provider) ? '官方原厂精准匹配' : '渠道精准匹配 (' + exactHit.provider + ')' };
   }
 
@@ -935,6 +946,31 @@ function scanAll(opts) {
     report.push(row);
   }
   return report;
+}
+
+// Models whose matched public price never reached settings.json. A model can
+// have a matched price in the page list and still bill $0 in magpie's usage
+// page, because usage cost is recomputed from settings at read time and there
+// is no key for it there (muse-ember-1.1-free matched a paid sibling only
+// after the zero-price exact hit stopped short-circuiting). Candidates are
+// the old unpriced-and-matched set, plus matched-nonzero models whose
+// effective settings price is absent. An existing key -- even an explicit $0
+// the user set in magpie's editor -- is never a candidate:补价只增不覆盖.
+function publicPriceCandidates(report, prices) {
+  const all = prices && typeof prices === 'object' ? prices : getCustomPrices();
+  const bareOf = (model) => {
+    const s = String(model || '');
+    const i = s.indexOf('/');
+    return i >= 0 ? s.slice(i + 1) : s;
+  };
+  return (report || []).filter((item) => {
+    if (!item || !item.matched) return false;
+    const eff = all[item.model] !== undefined ? all[item.model] : all['*/' + bareOf(item.model)];
+    if (eff !== undefined) return false;
+    if (item.isUnpriced) return true;
+    const c = item.matched.cost || {};
+    return (+c.input || 0) > 0 || (+c.output || 0) > 0;
+  });
 }
 
 function applyPrice(model, priceString) {
@@ -1518,6 +1554,8 @@ module.exports = {
   UNATTRIBUTED,
   matchModel,
   scanAll,
+  getCustomPrices,
+  publicPriceCandidates,
   applyPrice,
   resetPrice,
   applyGlobalMode,

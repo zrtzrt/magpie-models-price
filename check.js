@@ -566,10 +566,11 @@ console.log('9. 测试页面插件 CSP 规范（magpie 页面沙盒）...');
       /await\s+reloadModelData\s*\(/.test(syncSrc) && /loadScript\(\s*"models-data\.js"/.test(app),
       "手动/自动同步必须重新加载 models-data.js，不能只重画页面打开时的旧价格快照"
     );
+    // Windows 的 git 检出可能把 app.js 转成 CRLF；探针读入后先去掉 CR，再按 LF 的函数边界切片。
     const probe = [
       'const vm = require("node:vm");',
       'const fs = require("node:fs");',
-      'const src = fs.readFileSync(' + JSON.stringify(path.join(pageDir, "app.js")) + ', "utf8");',
+      'const src = fs.readFileSync(' + JSON.stringify(path.join(pageDir, "app.js")) + ', "utf8").replaceAll(String.fromCharCode(13), "");',
       'const loadStart = src.indexOf("  function loadModelData() {");',
       'const loadEnd = src.indexOf("\\n  }\\n", loadStart) + 4;',
       'const reloadStart = src.indexOf("  async function reloadModelData(", loadEnd);',

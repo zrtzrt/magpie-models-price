@@ -204,6 +204,8 @@ function getVendorHints(target) {
   if (t.includes('mimo')) hints.push('xiaomi');
   if (t.includes('hy3') || t.includes('hy4') || t.includes('hunyuan')) hints.push('tencent');
   if (t.includes('step-')) hints.push('stepfun');
+  if (t.includes('grok')) hints.push('xai', 'x-ai');
+  if (t.includes('nemotron')) hints.push('nvidia');
   return hints;
 }
 
@@ -246,37 +248,43 @@ function loadCatalog() {
 }
 
 function cleanModelName(str) {
-  const rawName = str ? str.toLowerCase().replace(/^[a-z0-9_-]+\//, '') : '';
+  if (!str) return '';
+  const rawName = String(str).toLowerCase().replace(/^[a-z0-9_-]+\//, '');
   if (rawName === 'hy4flash' || rawName === 'hy4-flash') return 'hy4-flash';
-  if (rawName === 'hy4flash-free' || rawName === 'hy4-flash-free') return 'hy4-flash-free';
-  if (rawName === 'deepseek-flash') return 'deepseek-v4-flash';
+  // 官方 deepseek-flash 现在是 DeepSeek V4.1 Flash 1214 的 id，不能再并成旧的 v4。
+  if (rawName === 'deepseek-flash') return 'deepseek-v4.1-flash';
 
-  let s = str.toLowerCase()
+  let s = String(str).toLowerCase()
     .replace(/^[a-z0-9_-]+\//, '')
     .replace(/^(blian_|huoshan_|vlm_huoshan_)/, '')
+    .replace(/_/g, '-')
+    .replace(/^search-agent-dpsk-/, 'deepseek-')
+    .replace(/^hy4flash/, 'hy4-flash')
     .replace(/(-\d{6,8}|-\d{4}-\d{2}-\d{2})$/, '')
     .replace(/-ga(-\d+)?$/, '')
     .replace(/-tiered$/, '')
     .replace(/-control$/, '')
     .replace(/-n$/, '')
     .replace(/-sg$/, '')
-    .replace(/-preview.*$/, '')
+    // 只剥末尾的 -preview；-preview-tts / -image 等是另一种产品，绝不能截成基础名。
+    .replace(/-preview$/, '')
     .replace(/-thinking$/, '')
     .replace(/-agent$/, '')
     .replace(/-flashx/, '-flash')
-    .replace(/-code$/, '')
-    .replace(/_advisor_doubao$/, '')
-    .replace(/^search_agent_dpsk[_-]/, 'deepseek-')
     .replace(/-free$/, '')
     .replace(/-disabled$/, '')
-    .replace(/-1$/, '')
-    .replace(/_/g, '-');
+    .replace(/-1$/, '');
 
+  s = s.replace(/^qwen-(\d)/, 'qwen$1');
   s = s.replace(/qwen(\d)(\d)/, (_, a, b) => 'qwen' + a + '.' + b);
   s = s.replace(/glm-(\d)-(\d)/, (_, a, b) => 'glm-' + a + '.' + b);
-  s = s.replace(/v4[.-]1/, 'v4');
-  s = s.replace(/v4p1/, 'v4');
-  s = s.replace(/doubao[_-]1[_-]6/i, 'doubao-seed-1.6');
+  // models.dev 已同时有 v4 与 v4.1（价格/规格不同），不能把 v4.1 并成 v4。
+  // 这里只把 v4-1 / v4p1 的书写变体规范成 v4.1。
+  s = s.replace(/v(\d+)-(\d+)/g, 'v$1.$2');
+  s = s.replace(/v4p1/, 'v4.1');
+  s = s.replace(/^doubao-1-6/i, 'doubao-seed-1.6');
+  // 火山官方 id 用 doubao-seed-2-1-pro-260628，渠道显示为 doubao-seed-2.1-pro；同一款。
+  s = s.replace(/^doubao-seed-(\d+)-(\d+)/, 'doubao-seed-$1.$2');
 
   if (s.includes('2-0-lite') || s.includes('2.0-lite')) return 'doubao-seed-2.0-lite';
   if (s.includes('2-0-mini') || s.includes('2.0-mini')) return 'doubao-seed-2.0-mini';
@@ -284,6 +292,37 @@ function cleanModelName(str) {
   if (s === 'hy4' || s === 'hy4-preview' || s === 'hy4-free') return 'hunyuan-2.0-instruct';
 
   return s;
+}
+
+// 渠道把同一款模型叫成 -max / -auto / -official / -advisor / -350K 等变体时，
+// 在精确名找不到后逐层去掉这些「计费模式/入口」后缀再查一次。只做确定的字符串
+// 归一，不做全目录子串模糊匹配：'pro'、'flash'、'auto' 这类短名不能命中别家模型。
+const VARIANT_SUFFIX_STEPS = [
+  /-advisor(?:-default|-doubao)?$/,
+  /-official$/,
+  /-max$/,
+  /-auto$/,
+  /-highspeed$/,
+  /-decision$/,
+  /-\d+k$/,
+  /-antidowngrade$/,
+  /-preview$/
+];
+function variantForms(cleaned) {
+  const forms = [cleaned];
+  let cur = cleaned;
+  for (let guard = 0; guard < 8; guard++) {
+    let next = null;
+    for (const re of VARIANT_SUFFIX_STEPS) {
+      if (!re.test(cur)) continue;
+      const stripped = cur.replace(re, '');
+      if (stripped && stripped !== cur) { next = stripped; break; }
+    }
+    if (!next || forms.includes(next)) break;
+    forms.push(next);
+    cur = next;
+  }
+  return forms;
 }
 
 // Classify provider kind from runtime state (providers-state.json) or config
@@ -789,6 +828,14 @@ function catalogIndex(catalog) {
     list = byClean.get(clean);
     if (!list) byClean.set(clean, (list = []));
     list.push(entry);
+    // models.dev 的官方 deepseek-flash 是 V4.1 Flash 1214 的 id；补上渠道常用的快照名。
+    if (entry.provider === 'deepseek' && entry.model === 'deepseek-flash') {
+      for (const alias of ['deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214']) {
+        let aliasList = byClean.get(alias);
+        if (!aliasList) byClean.set(alias, (aliasList = []));
+        aliasList.push(entry);
+      }
+    }
   }
   index = { byLower, byClean, items };
   catalogIndexes.set(catalog, index);
@@ -798,50 +845,82 @@ function catalogIndex(catalog) {
 function matchModel(target, catalog) {
   const bare = (target.includes('/') ? target.split('/')[1] : target).toLowerCase();
   const cleaned = cleanModelName(target);
-  const hints = getVendorHints(target);
+  // 归一后的名字也参与厂商推断：Trae 的 dpsk 只有归一后才看得出是 deepseek。
+  const hints = getVendorHints(target + ' ' + cleaned);
   const index = catalogIndex(catalog);
 
   const exactCandidates = index.byLower.get(bare) || [];
   const cleanedCandidates = index.byClean.get(cleaned) || [];
-  const fuzzyCandidates = [];
-  for (const item of index.items) {
-    if (item.lower.includes(cleaned) || cleaned.includes(item.clean)) fuzzyCandidates.push(item.entry);
-  }
 
   function pickBest(list) {
     if (!list.length) return null;
+    const priceFreq = new Map();
+    for (const c of list) {
+      const key = (+c.cost.input || 0) + '/' + (+c.cost.output || 0);
+      priceFreq.set(key, (priceFreq.get(key) || 0) + 1);
+    }
+    const dateOf = (c) => { const m = String(c.model).match(/-(\d{6}|\d{8})$/); return m ? +m[1] : 0; };
     const sorted = [...list].sort((a, b) => {
-      // 0. Exact provider name match for vendor hint (e.g. 'google' === 'google' over 'google-vertex')
+      // 0. 有正价的条目优先于 $0 的 coding-plan/免费镜像：前者才是可比的公价。
+      const aNonZero = (a.cost.input > 0 || a.cost.output > 0) ? 1 : 0;
+      const bNonZero = (b.cost.input > 0 || b.cost.output > 0) ? 1 : 0;
+      if (aNonZero !== bNonZero) return bNonZero - aNonZero;
+
+      // 1. Exact provider name match for vendor hint (e.g. 'google' === 'google' over 'google-vertex')
       const aExactProv = hints.some(h => a.provider.toLowerCase() === h) ? 1 : 0;
       const bExactProv = hints.some(h => b.provider.toLowerCase() === h) ? 1 : 0;
       if (aExactProv !== bExactProv) return bExactProv - aExactProv;
 
-      // 1. Direct provider match for vendor hint (e.g. provider 'deepseek' for 'deepseek')
+      // 2. Direct provider match for vendor hint (e.g. provider 'deepseek' for 'deepseek')
       const aProvHint = hints.some(h => a.provider.toLowerCase().includes(h) || h.includes(a.provider.toLowerCase())) ? 1 : 0;
       const bProvHint = hints.some(h => b.provider.toLowerCase().includes(h) || h.includes(b.provider.toLowerCase())) ? 1 : 0;
       if (aProvHint !== bProvHint) return bProvHint - aProvHint;
 
-      // 2. Official maker preference
+      // 3. Official maker preference
       const aOff = isOfficialMaker(a.provider) ? 1 : 0;
       const bOff = isOfficialMaker(b.provider) ? 1 : 0;
       if (aOff !== bOff) return bOff - aOff;
 
-      // 3. Model name match for vendor hint
+      // 4. 同价候选越多越像公开目录价；不能只因为某家转售最便宜就选它。
+      const aFreq = priceFreq.get((+a.cost.input || 0) + '/' + (+a.cost.output || 0)) || 0;
+      const bFreq = priceFreq.get((+b.cost.input || 0) + '/' + (+b.cost.output || 0)) || 0;
+      if (aFreq !== bFreq) return bFreq - aFreq;
+
+      // 5. 同名时正式版优先于 preview 快照；6. 同日名取较新的日期快照。
+      const aPreview = /-preview/i.test(a.model) ? 0 : 1;
+      const bPreview = /-preview/i.test(b.model) ? 0 : 1;
+      if (aPreview !== bPreview) return bPreview - aPreview;
+      const aDate = dateOf(a);
+      const bDate = dateOf(b);
+      if (aDate !== bDate) return bDate - aDate;
+
+      // 7. Model name match for vendor hint
       const aModelHint = hints.some(h => a.model.toLowerCase().includes(h)) ? 1 : 0;
       const bModelHint = hints.some(h => b.model.toLowerCase().includes(h)) ? 1 : 0;
       if (aModelHint !== bModelHint) return bModelHint - aModelHint;
-
-      const aNonZero = (a.cost.input > 0 || a.cost.output > 0) ? 1 : 0;
-      const bNonZero = (b.cost.input > 0 || b.cost.output > 0) ? 1 : 0;
-      return bNonZero - aNonZero;
+      return 0;
     });
     return sorted[0];
   }
+  const hinted = (list) => list.filter(c => hints.some(h => c.provider.toLowerCase().includes(h)));
 
-  const hintCleaned = cleanedCandidates.filter(c => hints.some(h => c.provider.toLowerCase().includes(h)));
+  const hintCleaned = hinted(cleanedCandidates);
   if (hintCleaned.length > 0) {
     const best = pickBest(hintCleaned);
     return { match: best, confidence: 'exact', reason: '原厂规约匹配 (' + best.provider + ')' };
+  }
+
+  // -max/-auto/-official/-advisor/-350K 等规格变体：先找带厂商线索的规整名。
+  // 这些是确定的字符串归一，不再做全目录子串模糊匹配。
+  const forms = variantForms(cleaned);
+  for (let i = 1; i < forms.length; i++) {
+    const candidates = index.byClean.get(forms[i]) || [];
+    if (!candidates.length) continue;
+    const hintVariants = hinted(candidates);
+    if (hintVariants.length) {
+      const best = pickBest(hintVariants);
+      return { match: best, confidence: 'high', reason: '同族规格归一 (' + best.provider + ')' };
+    }
   }
 
   const exactHit = pickBest(exactCandidates);
@@ -865,15 +944,11 @@ function matchModel(target, catalog) {
     return { match: cleanedHit, confidence: 'high', reason: isOfficialMaker(cleanedHit.provider) ? '官方规格匹配' : '渠道规格匹配 (' + cleanedHit.provider + ')' };
   }
 
-  const hintFuzzy = fuzzyCandidates.filter(c => hints.some(h => c.provider.toLowerCase().includes(h)));
-  if (hintFuzzy.length > 0) {
-    const best = pickBest(hintFuzzy);
-    return { match: best, confidence: 'medium', reason: '关联厂商模型 (' + best.provider + ')' };
-  }
-
-  const fuzzyHit = pickBest(fuzzyCandidates);
-  if (fuzzyHit) {
-    return { match: fuzzyHit, confidence: 'medium', reason: '模糊推荐匹配 (' + fuzzyHit.provider + ')' };
+  for (let i = 1; i < forms.length; i++) {
+    const candidates = index.byClean.get(forms[i]) || [];
+    if (!candidates.length) continue;
+    const best = pickBest(candidates);
+    if (best) return { match: best, confidence: 'high', reason: '同族规格归一 (' + best.provider + ')' };
   }
 
   return null;

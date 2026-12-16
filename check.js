@@ -44,6 +44,85 @@ const mTraeMax = matcher.matchModel('trae-cn/search_agent_dpsk_v4.1_flash-max', 
 assert(mTraeMax !== null && mTraeMax.match.cost.input === 0.15, 'Trae ds4.1-max 不应错配到 $0 模型，实测: ' + JSON.stringify(mTraeMax && mTraeMax.match));
 console.log('   ✓ Trae search_agent_dpsk_v4.1_flash-max 匹配成功 ->', mTraeMax.match.provider + '/' + mTraeMax.match.model);
 
+// 3b. 匹配规则回归（自带固定目录，不依赖当天 models.dev 缓存里的条目顺序/价格）。
+{
+  const c = (input, output, cache_read = 0, cache_write = 0) => ({ input, output, cache_read, cache_write });
+  const regCatalog = [
+    // 目录刷新后 volcengine 的 DeepSeek 镜像排在前面，Trae 的 dpsk 别名仍必须落到 DeepSeek 原厂。
+    { provider: 'volcengine', model: 'deepseek-v4-flash-ga-260731', name: 'DeepSeek V4 Flash 0731', cost: c(0.4453, 1.3359, 0.01484) },
+    { provider: 'deepseek', model: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', cost: c(0.15, 0.6, 0.003) },
+    { provider: 'deepseek', model: 'deepseek-flash', name: 'DeepSeek V4.1 Flash 1214', cost: c(0.15, 0.6, 0.003) },
+    { provider: 'tencent-token-plan', model: 'deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash 1214', cost: c(0.149215, 0.59686, 0.002984) },
+    // TTS 是独立产品，不能因 -preview-tts 被截断而冒充 Gemini 2.5 Pro 的文字价。
+    { provider: 'google', model: 'gemini-2.5-pro-preview-tts', name: 'Gemini 2.5 Pro Preview TTS', cost: c(1, 20) },
+    { provider: 'google', model: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', cost: c(0.75, 3.75, 0.075) },
+    // -max 是入口/计费模式变体，应回到同族模型，而不是模糊命中更便宜的 glm-5。
+    { provider: 'zhipuai', model: 'glm-5', name: 'GLM-5', cost: c(0.59758, 2.68911, 0.1494) },
+    { provider: 'zhipuai', model: 'glm-5.3-flash', name: 'GLM-5.3 Flash', cost: c(0.11952, 0.41831, 0.03436) },
+    { provider: 'alibaba', model: 'qwen3.7-plus', name: 'Qwen3.7 Plus', cost: c(0.276, 1.101, 0.056) },
+    // 以下条目是旧模糊匹配的陷阱：pro/flash/free/seed-code 都曾把不相干模型拉进来。
+    { provider: 'alibaba', model: 'kimi-k3.1-pro-prime', name: 'Kimi K3.1 Pro Prime', cost: c(4, 20, 0.2) },
+    { provider: 'alibaba', model: 'qwen-flash', name: 'Qwen Flash', cost: c(0.05, 0.4, 0.01) },
+    { provider: 'openrouter', model: 'openrouter/free', name: 'Free', cost: c(0, 0) },
+    { provider: 'opencode', model: 'x-preview-f-free', name: 'X Preview F Free', cost: c(0, 0) },
+    { provider: 'zenmux', model: 'bytedance/doubao-seed-code', name: 'Doubao Seed Code', cost: c(0.17, 1.12, 0.034) },
+    // hy4flash-free：有同族付费公价时不能命中 opencode 的 $0 镜像。
+    { provider: 'opencode', model: 'hy4-flash-free', name: 'Hy4 Flash Free', cost: c(0, 0) },
+    { provider: 'tencent-token-plan', model: 'hy4-flash', name: 'Hy4 Flash', cost: c(0.074858, 0.299433, 0.002994) },
+    // 豆包：官方 id 用连字符版本号，coding-plan 是 $0 订阅条目，另有新旧两个日期快照。
+    { provider: 'volcengine-coding-plan', model: 'doubao-seed-2.1-pro', name: 'Seed 2.1 Pro', cost: c(0, 0) },
+    { provider: 'volcengine', model: 'doubao-seed-2-1-pro-260628', name: 'Seed 2.1 Pro', cost: c(0.8906, 4.45301, 0.17812) },
+    { provider: 'volcengine', model: 'doubao-seed-2-1-pro-260915', name: 'Seed 2.1 Pro', cost: c(0.8983, 4.49149, 0.17966) },
+    // 没有原厂条目时，不取最便宜的个别转售报价，取多数条目一致的目录价。
+    { provider: 'qihang-ai', model: 'gemini-3-pro-preview', name: 'Gemini 3 Pro Preview', cost: c(0.57, 3.43) },
+    { provider: '302ai', model: 'gemini-3-pro-preview', name: 'Gemini 3 Pro Preview', cost: c(2, 12) },
+    { provider: 'helicone', model: 'gemini-3-pro-preview', name: 'Gemini 3 Pro Preview', cost: c(2, 12, 0.2) }
+  ];
+  const mr = (name) => matcher.matchModel(name, regCatalog);
+
+  const rTraeFix = mr('trae-cn/search_agent_dpsk_v4.1_flash');
+  assert(rTraeFix && rTraeFix.match.provider === 'deepseek' && rTraeFix.match.cost.input === 0.15 && rTraeFix.match.cost.output === 0.6,
+    'Trae dpsk 归一后应带 deepseek 厂商线索并命中官方价，不能按目录顺序落到 volcengine 镜像: ' + JSON.stringify(rTraeFix));
+  const rTraeFixMax = mr('trae-cn/search_agent_dpsk_v4.1_flash-max');
+  assert(rTraeFixMax && rTraeFixMax.match.provider === 'deepseek' && rTraeFixMax.match.cost.input === 0.15, 'Trae dpsk -max 应归一命中官方价: ' + JSON.stringify(rTraeFixMax));
+  const rTrae1214 = mr('trae-cn/deepseek-v4.1-flash-1214-max');
+  assert(rTrae1214 && rTrae1214.match.provider === 'deepseek' && rTrae1214.match.cost.input === 0.15, 'DeepSeek V4.1 Flash 1214 快照应优先原厂条目: ' + JSON.stringify(rTrae1214));
+  assert.strictEqual(matcher.cleanModelName('deepseek-v4.1-flash'), 'deepseek-v4.1-flash', 'v4.1 不能再被并成 v4');
+  assert.strictEqual(matcher.cleanModelName('mclaw/huoshan_deepseek_v4_1_flash'), 'deepseek-v4.1-flash', 'huoshan_ 前缀的 v4_1 书写应归一为 v4.1');
+
+  const rTts = mr('gemini/gemini-2.5-pro');
+  assert(rTts && rTts.match.model === 'gemini-2.5-pro' && rTts.match.cost.input === 0.75, 'Gemini 2.5 Pro 不能配到 preview-tts: ' + JSON.stringify(rTts));
+
+  const rGlm = mr('trae-cn/glm-5.3-flash-max');
+  assert(rGlm && rGlm.match.model === 'glm-5.3-flash' && rGlm.match.cost.input === 0.11952, 'glm-5.3-flash-max 应命中 glm-5.3-flash 而不是 glm-5: ' + JSON.stringify(rGlm));
+  const rQwen = mr('trae-cn/qwen-3.7-plus-max');
+  assert(rQwen && rQwen.match.provider === 'alibaba' && rQwen.match.model === 'qwen3.7-plus' && rQwen.match.cost.input === 0.276, 'qwen-3.7-plus-max 应命中 qwen3.7-plus: ' + JSON.stringify(rQwen));
+
+  for (const name of ['qwenwork/pro', 'qwenwork/flash', 'workbuddy-ai/hy4free', 'loomy/doubao-seedream-5.5']) {
+    assert.strictEqual(mr(name), null, '含义不明的渠道短名/别家产品名不应模糊匹配: ' + name + ' -> ' + JSON.stringify(mr(name)));
+  }
+
+  const rDoubao = mr('trae-cn/Doubao-Seed-2.1-Pro');
+  assert(rDoubao && rDoubao.match.provider === 'volcengine' && rDoubao.match.model === 'doubao-seed-2-1-pro-260915' && rDoubao.match.cost.input === 0.8983,
+    '豆包 2.1 Pro 应取火山官方正价且选最新日期快照，不能取 coding-plan 的 $0: ' + JSON.stringify(rDoubao));
+  const rDoubaoMax = mr('trae-cn/Doubao-Seed-2.1-Pro-max');
+  assert(rDoubaoMax && rDoubaoMax.match.provider === 'volcengine' && rDoubaoMax.match.cost.input === 0.8983, '豆包 2.1 Pro -max 应同官方价: ' + JSON.stringify(rDoubaoMax));
+
+  const rHyFree = mr('workbuddy-ai/hy4flash-free');
+  assert(rHyFree && rHyFree.match.cost.input === 0.074858 && rHyFree.match.cost.output === 0.299433, 'hy4flash-free 应按同族付费公价，不能命中 $0 镜像: ' + JSON.stringify(rHyFree));
+
+  const rGem = mr('gemini/gemini-3-pro-preview');
+  assert(rGem && rGem.match.cost.input === 2 && rGem.match.cost.output === 12 && rGem.match.provider !== 'qihang-ai',
+    '无原厂条目时应取多数转售条目一致的 2/12，不能取最便宜的个别报价: ' + JSON.stringify(rGem));
+
+  const appSrc = fs.readFileSync(path.join(__dirname, 'page/app.js'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.join(__dirname, 'page/index.html'), 'utf8');
+  assert(!appSrc.includes('syncAllMatched') && !appSrc.includes('btn-sync-all') && !htmlSrc.includes('btn-sync-all'),
+    '“全部匹配公价”不能再把公价快照写进 options.customPrices（那会把公价标成自定义并冻结）');
+  console.log('   ✓ 匹配规则回归通过：dpsk 官方价、TTS 隔离、-max/-advisor 归一、模糊短名拒绝、豆包官方价、付费同族、共识择价、同步按钮不再污染自定义价');
+}
+
+
 const m2 = matcher.matchModel('antigravity/claude-opus-4-6-thinking', catalog);
 assert(m2 !== null && m2.match.provider === 'anthropic', 'Claude Opus 应精准匹配到 anthropic');
 console.log('   ✓ Claude 匹配成功 ->', m2.match.provider + '/' + m2.match.model);

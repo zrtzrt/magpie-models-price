@@ -2571,25 +2571,6 @@
     return t("toast_price_unverified", { key: bad.key, actual });
   }
 
-  async function syncAllMatched() {
-    let count = 0;
-    for (const m of rawModels) {
-      if (m.matched) {
-        customPrices[m.model] = {
-          input: m.matched.cost.input,
-          output: m.matched.cost.output,
-          cache_read: m.matched.cost.cache_read,
-          cache_write: m.matched.cost.cache_write
-        };
-        count++;
-      }
-    }
-    await persistOptions();
-    renderStats();
-    renderList();
-    showToast(t("toast_sync_all", { count }));
-  }
-
   // 11. 事件绑定
   $("filter-seg").addEventListener("click", (e) => {
     const btn = e.target.closest("button");
@@ -2733,8 +2714,6 @@
       updatePeakPreview();
     });
   }
-
-  $("btn-sync-all").addEventListener("click", syncAllMatched);
 
   // 自动刷新机制 (Tab 切回、窗口聚焦、30秒定时器)
   if (globalThis.magpie && typeof magpie.onVisibility === "function") {

@@ -30,17 +30,25 @@ console.log('   ✓ 活跃模型读取成功，当前包含:', models.length, '�
 
 // 3. 验证核心厂商智能匹配算法
 console.log('3. 测试智能匹配规则...');
-const m1 = matcher.matchModel('workbuddy/deepseek-v4.1-flash', catalog);
+// 匹配断言必须用自带固定目录：本机有完整 models.dev 缓存，CI 只有 loadCatalog 的 3 条兜底条目，
+// 用环境里的 catalog 会让同一份代码在本机通过、在 CI 全部失败，也挡不住缓存刷新带来的假绿。
+const fixedCatalog = [
+  { provider: 'deepseek', model: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', cost: { input: 0.15, output: 0.6, cache_read: 0.003, cache_write: 0 } },
+  { provider: 'deepseek', model: 'deepseek-flash', name: 'DeepSeek V4.1 Flash 1214', cost: { input: 0.15, output: 0.6, cache_read: 0.003, cache_write: 0 } },
+  { provider: 'anthropic', model: 'claude-opus-4-6', name: 'Claude Opus 4.6', cost: { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 } },
+  { provider: 'google', model: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', cost: { input: 0.75, output: 3.75, cache_read: 0.075, cache_write: 0 } }
+];
+const m1 = matcher.matchModel('workbuddy/deepseek-v4.1-flash', fixedCatalog);
 assert(m1 !== null && m1.match.provider.includes('deepseek'), 'DeepSeek 应精准匹配到 deepseek 原厂或官方规约');
 console.log('   ✓ DeepSeek 匹配成功 ->', m1.match.provider + '/' + m1.match.model);
 
 // Trae 的 search_agent_dpsk_* 是 DeepSeek V4.1 Flash 的内部叫法，dpsk 段必须归一成 deepseek，
 // 否则整条匹配不到任何价目（页面显示 no price is known），-max 变体还会被错配到 $0 免费模型。
-const mTrae = matcher.matchModel('trae-cn/search_agent_dpsk_v4.1_flash', catalog);
+const mTrae = matcher.matchModel('trae-cn/search_agent_dpsk_v4.1_flash', fixedCatalog);
 assert(mTrae !== null, 'Trae search_agent_dpsk_v4.1_flash 应匹配到 DeepSeek 价目');
 assert(mTrae.match.cost.input === 0.15 && mTrae.match.cost.output === 0.6, 'Trae ds4.1 应按 DeepSeek V4 Flash 公价计价，实测: ' + JSON.stringify(mTrae.match));
 console.log('   ✓ Trae search_agent_dpsk_v4.1_flash 匹配成功 ->', mTrae.match.provider + '/' + mTrae.match.model);
-const mTraeMax = matcher.matchModel('trae-cn/search_agent_dpsk_v4.1_flash-max', catalog);
+const mTraeMax = matcher.matchModel('trae-cn/search_agent_dpsk_v4.1_flash-max', fixedCatalog);
 assert(mTraeMax !== null && mTraeMax.match.cost.input === 0.15, 'Trae ds4.1-max 不应错配到 $0 模型，实测: ' + JSON.stringify(mTraeMax && mTraeMax.match));
 console.log('   ✓ Trae search_agent_dpsk_v4.1_flash-max 匹配成功 ->', mTraeMax.match.provider + '/' + mTraeMax.match.model);
 
@@ -123,11 +131,11 @@ console.log('   ✓ Trae search_agent_dpsk_v4.1_flash-max 匹配成功 ->', mTra
 }
 
 
-const m2 = matcher.matchModel('antigravity/claude-opus-4-6-thinking', catalog);
+const m2 = matcher.matchModel('antigravity/claude-opus-4-6-thinking', fixedCatalog);
 assert(m2 !== null && m2.match.provider === 'anthropic', 'Claude Opus 应精准匹配到 anthropic');
 console.log('   ✓ Claude 匹配成功 ->', m2.match.provider + '/' + m2.match.model);
 
-const m3 = matcher.matchModel('antigravity/gemini-3.8-flash-tiered', catalog);
+const m3 = matcher.matchModel('antigravity/gemini-3.8-flash-tiered', fixedCatalog);
 assert(m3 !== null && m3.match.provider === 'google', 'Gemini 应精准匹配到 google');
 console.log('   ✓ Gemini 匹配成功 ->', m3.match.provider + '/' + m3.match.model);
 

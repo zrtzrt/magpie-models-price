@@ -588,6 +588,7 @@
       .replace(/-flashx/, '-flash')
       .replace(/-code$/, '')
       .replace(/_advisor_doubao$/, '')
+      .replace(/^search_agent_dpsk[_-]/, 'deepseek-')
       .replace(/-free$/, '')
       .replace(/-disabled$/, '')
       .replace(/-1$/, '')

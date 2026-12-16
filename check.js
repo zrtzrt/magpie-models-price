@@ -34,6 +34,16 @@ const m1 = matcher.matchModel('workbuddy/deepseek-v4.1-flash', catalog);
 assert(m1 !== null && m1.match.provider.includes('deepseek'), 'DeepSeek 应精准匹配到 deepseek 原厂或官方规约');
 console.log('   ✓ DeepSeek 匹配成功 ->', m1.match.provider + '/' + m1.match.model);
 
+// Trae 的 search_agent_dpsk_* 是 DeepSeek V4.1 Flash 的内部叫法，dpsk 段必须归一成 deepseek，
+// 否则整条匹配不到任何价目（页面显示 no price is known），-max 变体还会被错配到 $0 免费模型。
+const mTrae = matcher.matchModel('trae-cn/search_agent_dpsk_v4.1_flash', catalog);
+assert(mTrae !== null, 'Trae search_agent_dpsk_v4.1_flash 应匹配到 DeepSeek 价目');
+assert(mTrae.match.cost.input === 0.15 && mTrae.match.cost.output === 0.6, 'Trae ds4.1 应按 DeepSeek V4 Flash 公价计价，实测: ' + JSON.stringify(mTrae.match));
+console.log('   ✓ Trae search_agent_dpsk_v4.1_flash 匹配成功 ->', mTrae.match.provider + '/' + mTrae.match.model);
+const mTraeMax = matcher.matchModel('trae-cn/search_agent_dpsk_v4.1_flash-max', catalog);
+assert(mTraeMax !== null && mTraeMax.match.cost.input === 0.15, 'Trae ds4.1-max 不应错配到 $0 模型，实测: ' + JSON.stringify(mTraeMax && mTraeMax.match));
+console.log('   ✓ Trae search_agent_dpsk_v4.1_flash-max 匹配成功 ->', mTraeMax.match.provider + '/' + mTraeMax.match.model);
+
 const m2 = matcher.matchModel('antigravity/claude-opus-4-6-thinking', catalog);
 assert(m2 !== null && m2.match.provider === 'anthropic', 'Claude Opus 应精准匹配到 anthropic');
 console.log('   ✓ Claude 匹配成功 ->', m2.match.provider + '/' + m2.match.model);
@@ -57,12 +67,16 @@ const m5 = matcher.matchModel('opencode-zen-free/muse-ember-1.1-free', [museCata
 assert(m5 !== null && m5.match.cost.input === 0 && m5.match.cost.output === 0, '只有零价条目时免费模型应保持 $0');
 console.log('   ✓ 真免费模型(无付费同族)保持零价 ->', m5.match.provider + '/' + m5.match.model);
 
-// 补价候选:页面有匹配价但 settings 缺键的模型用量费用会是 $0(match-public 与
-// 宿主 tick 共用此判定)。已有键(含显式 $0)绝不覆盖;旧口径 isUnpriced 照常入选。
+// 补价候选(插件口径):settings 键多为插件自写,不算用户意图。只有插件页面自定义价
+// (customPrices,含显式 $0)受保护;非自定义的缺键/全零/过期键按公价补,已等于公价不重复写;
+// API(payg)渠道除外;旧口径 isUnpriced 照常入选。
 const candPrices = {
   'explicit/zero-model': { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+  'workbuddy-ai/deepseek-v4.1-flash': { input: 0, output: 0, cache_read: 0, cache_write: 0 },
   'priced/model': { input: 1, output: 2, cache_read: 0, cache_write: 0 },
-  'wild/free': { input: 0, output: 0, cache_read: 0, cache_write: 0 }
+  'wild/free': { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+  'api/deepseek-v4.1-flash': { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+  'already/public-model': { input: 0.5, output: 1, cache_read: 0, cache_write: 0 }
 };
 const candModels = matcher.publicPriceCandidates([
   { model: 'opencode-zen-2/muse-ember-1.1-free', isUnpriced: false, matched: { cost: { input: 0.07, output: 0.35, cache_read: 0.002, cache_write: 0 } } },
@@ -70,9 +84,16 @@ const candModels = matcher.publicPriceCandidates([
   { model: 'priced/model', isUnpriced: false, matched: { cost: { input: 1, output: 1, cache_read: 0, cache_write: 0 } } },
   { model: 'wild/free', isUnpriced: false, matched: { cost: { input: 0.5, output: 1, cache_read: 0, cache_write: 0 } } },
   { model: 'old/unpriced-model', isUnpriced: true, matched: { cost: { input: 0, output: 0, cache_read: 0, cache_write: 0 } } },
-  { model: 'no/match', isUnpriced: true, matched: null }
-], candPrices).map((i) => i.model);
-assert.deepStrictEqual(candModels, ['opencode-zen-2/muse-ember-1.1-free', 'old/unpriced-model'], '补价候选应只含 settings 缺键且有匹配价的模型');
+  { model: 'no/match', isUnpriced: true, matched: null },
+  // free 变体的全零键不算已定价：旧版批量写下的 $0 会让用量永远 ¥0，须补同族公价
+  { model: 'workbuddy-ai/deepseek-v4.1-flash', isUnpriced: false, currentPrice: 'Free model ($0.00)', matched: { cost: { input: 0.15, output: 0.6, cache_read: 0.003, cache_write: 0 } } },
+  { model: 'api/deepseek-v4.1-flash', isUnpriced: false, providerKind: 'api', matched: { cost: { input: 0.15, output: 0.6, cache_read: 0.003, cache_write: 0 } } },
+  { model: 'already/public-model', isUnpriced: false, matched: { cost: { input: 0.5, output: 1, cache_read: 0, cache_write: 0 } } }
+], candPrices, {
+  'explicit/zero-model': { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+  'priced/model': { input: 1, output: 2, cache_read: 0, cache_write: 0 }
+}).map((i) => i.model);
+assert.deepStrictEqual(candModels, ['opencode-zen-2/muse-ember-1.1-free', 'wild/free', 'old/unpriced-model', 'workbuddy-ai/deepseek-v4.1-flash'], '补价候选应只含非插件自定义、非 API、settings 不是公价且有匹配价的模型（插件自定义含显式 $0 受保护）');
 console.log('   ✓ 补价候选判定通过 ->', candModels.join(', '));
 
 // 4. 验证定价状态检测

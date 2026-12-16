@@ -266,6 +266,7 @@ function cleanModelName(str) {
     .replace(/-flashx/, '-flash')
     .replace(/-code$/, '')
     .replace(/_advisor_doubao$/, '')
+    .replace(/^search_agent_dpsk[_-]/, 'deepseek-')
     .replace(/-free$/, '')
     .replace(/-disabled$/, '')
     .replace(/-1$/, '')
@@ -952,24 +953,36 @@ function scanAll(opts) {
 // have a matched price in the page list and still bill $0 in magpie's usage
 // page, because usage cost is recomputed from settings at read time and there
 // is no key for it there (muse-ember-1.1-free matched a paid sibling only
-// after the zero-price exact hit stopped short-circuiting). Candidates are
-// the old unpriced-and-matched set, plus matched-nonzero models whose
-// effective settings price is absent. An existing key -- even an explicit $0
-// the user set in magpie's editor -- is never a candidate:补价只增不覆盖.
-function publicPriceCandidates(report, prices) {
+// after the zero-price exact hit stopped short-circuiting).
+//
+// 适用范围以插件为界：settings.modelPrices 里的键大多是插件自己写入的
+// （页面保存、宿主补价 tick、旧版批量应用），键存在不等于用户意图。只有用户
+// 在插件页面里定过的价（options.customPrices，含显式 $0）才受保护；其余非 API
+// 渠道一律用匹配到的公价——缺键、全零键、过期键都补/更新。API(payg) 渠道用
+// 渠道自有价，不覆盖。已等于公价的键不重复写，避免设置被反复写盘。
+function publicPriceCandidates(report, prices, custom) {
   const all = prices && typeof prices === 'object' ? prices : getCustomPrices();
+  const customs = custom instanceof Set ? custom
+    : Array.isArray(custom) ? new Set(custom)
+    : custom && typeof custom === 'object' ? new Set(Object.keys(custom))
+    : new Set();
   const bareOf = (model) => {
     const s = String(model || '');
     const i = s.indexOf('/');
     return i >= 0 ? s.slice(i + 1) : s;
   };
+  const samePrice = (a, b) => !!a && ['input', 'output', 'cache_read', 'cache_write'].every((k) => (+a[k] || 0) === (+b[k] || 0));
   return (report || []).filter((item) => {
     if (!item || !item.matched) return false;
-    const eff = all[item.model] !== undefined ? all[item.model] : all['*/' + bareOf(item.model)];
-    if (eff !== undefined) return false;
-    if (item.isUnpriced) return true;
+    const bare = bareOf(item.model);
+    if (customs.has(item.model) || customs.has('*/' + bare)) return false;
+    if (item.providerKind === 'api') return false;
     const c = item.matched.cost || {};
-    return (+c.input || 0) > 0 || (+c.output || 0) > 0;
+    if ((+c.input || 0) > 0 || (+c.output || 0) > 0) {
+      const eff = all[item.model] !== undefined ? all[item.model] : all['*/' + bare];
+      return !samePrice(eff, c);
+    }
+    return !!item.isUnpriced;
   });
 }
 

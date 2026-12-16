@@ -37,6 +37,12 @@
     rawModels = rows.map(normalizeModelItem).filter(Boolean);
     return true;
   }
+  // 公价由宿主重算并写入 models-data.js。页面首次打开时读到的只是当时那份快照，
+  // 后续补价不会改这里的 rawModels；每次同步都必须重新取脚本，否则刷新只会重画旧价。
+  async function reloadModelData(timeoutMs) {
+    const ok = await loadScript("models-data.js", timeoutMs || 5000);
+    return ok && loadModelData();
+  }
   loadModelData();
 
   // loadScript re-runs one of this page's own scripts, cache-busted. It is the
@@ -908,6 +914,13 @@
 
     try {
       if (globalThis.magpie) {
+        // 先重读模型快照，再读选项与用量。加载失败时保留旧 rawModels，不清空页面。
+        try {
+          if (!(await reloadModelData(8000))) console.warn("Failed to reload model prices");
+        } catch (e) {
+          console.warn("Failed to reload model prices:", e);
+        }
+
         // 读取插件选项与定价
         try {
           pluginOptions = (await magpie.options.get()) || {};

@@ -251,6 +251,8 @@ function cleanModelName(str) {
   if (!str) return '';
   const rawName = String(str).toLowerCase().replace(/^[a-z0-9_-]+\//, '');
   if (rawName === 'hy4flash' || rawName === 'hy4-flash') return 'hy4-flash';
+  // WorkBuddy 的 hy4std 是 Hy4 标准版、hy4free 是它的免费额度入口；models.dev 的独立条目叫 hy4。
+  if (rawName === 'hy4std' || rawName === 'hy4free') return 'hy4';
   // 官方 deepseek-flash 现在是 DeepSeek V4.1 Flash 1214 的 id，不能再并成旧的 v4。
   if (rawName === 'deepseek-flash') return 'deepseek-v4.1-flash';
 
@@ -289,7 +291,8 @@ function cleanModelName(str) {
   if (s.includes('2-0-lite') || s.includes('2.0-lite')) return 'doubao-seed-2.0-lite';
   if (s.includes('2-0-mini') || s.includes('2.0-mini')) return 'doubao-seed-2.0-mini';
   if (s.includes('hy-vision') || s.includes('hunyuan-vision')) return 'hunyuan-2.0-instruct';
-  if (s === 'hy4' || s === 'hy4-preview' || s === 'hy4-free') return 'hunyuan-2.0-instruct';
+  // Hy4 已是 models.dev 的独立模型（hy4 / hy4-flash），不能再并到 hunyuan-2.0-instruct：
+  // 旧映射会把目录里的 hy4 条目改名，使 hy4std/hy4free 这类渠道别名无价可配。
 
   return s;
 }

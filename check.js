@@ -77,6 +77,10 @@ console.log('   ✓ Trae search_agent_dpsk_v4.1_flash-max 匹配成功 ->', mTra
     // hy4flash-free：有同族付费公价时不能命中 opencode 的 $0 镜像。
     { provider: 'opencode', model: 'hy4-flash-free', name: 'Hy4 Flash Free', cost: c(0, 0) },
     { provider: 'tencent-token-plan', model: 'hy4-flash', name: 'Hy4 Flash', cost: c(0.074858, 0.299433, 0.002994) },
+    // Hy4 标准版是独立模型（不是 hunyuan-2.0-instruct）；WorkBuddy 的 hy4std/hy4free 都指向它。
+    { provider: 'tencent-token-plan', model: 'hy4', name: 'Hy4', cost: c(0.898298, 2.694894, 0.044915) },
+    { provider: 'tencent-tokenhub', model: 'hy4', name: 'Hy4', cost: c(0.834, 2.501, 0.042) },
+    { provider: 'opencode-go', model: 'hy4-preview', name: 'Hy4 preview', cost: c(0.834, 2.501, 0.042) },
     // 豆包：官方 id 用连字符版本号，coding-plan 是 $0 订阅条目，另有新旧两个日期快照。
     { provider: 'volcengine-coding-plan', model: 'doubao-seed-2.1-pro', name: 'Seed 2.1 Pro', cost: c(0, 0) },
     { provider: 'volcengine', model: 'doubao-seed-2-1-pro-260628', name: 'Seed 2.1 Pro', cost: c(0.8906, 4.45301, 0.17812) },
@@ -106,7 +110,7 @@ console.log('   ✓ Trae search_agent_dpsk_v4.1_flash-max 匹配成功 ->', mTra
   const rQwen = mr('trae-cn/qwen-3.7-plus-max');
   assert(rQwen && rQwen.match.provider === 'alibaba' && rQwen.match.model === 'qwen3.7-plus' && rQwen.match.cost.input === 0.276, 'qwen-3.7-plus-max 应命中 qwen3.7-plus: ' + JSON.stringify(rQwen));
 
-  for (const name of ['qwenwork/pro', 'qwenwork/flash', 'workbuddy-ai/hy4free', 'loomy/doubao-seedream-5.5']) {
+  for (const name of ['qwenwork/pro', 'qwenwork/flash', 'loomy/doubao-seedream-5.5']) {
     assert.strictEqual(mr(name), null, '含义不明的渠道短名/别家产品名不应模糊匹配: ' + name + ' -> ' + JSON.stringify(mr(name)));
   }
 
@@ -118,6 +122,15 @@ console.log('   ✓ Trae search_agent_dpsk_v4.1_flash-max 匹配成功 ->', mTra
 
   const rHyFree = mr('workbuddy-ai/hy4flash-free');
   assert(rHyFree && rHyFree.match.cost.input === 0.074858 && rHyFree.match.cost.output === 0.299433, 'hy4flash-free 应按同族付费公价，不能命中 $0 镜像: ' + JSON.stringify(rHyFree));
+  assert.strictEqual(matcher.cleanModelName('hy4'), 'hy4', 'Hy4 是独立模型，不能再被并到 hunyuan-2.0-instruct');
+  assert.strictEqual(matcher.cleanModelName('hy4-preview'), 'hy4', 'hy4-preview 应归到 Hy4 同族');
+  for (const name of ['workbuddy-ai/hy4std', 'workbuddy/hy4std', 'workbuddy-ai/hy4free', 'workbuddy-ai/hy4flash-free']) {
+    const rHy = mr(name);
+    const want = /flash/.test(name) ? [0.074858, 0.299433, 0.002994] : [0.898298, 2.694894, 0.044915];
+    assert(rHy && rHy.match.provider === 'tencent-token-plan' && rHy.match.model === (want[0] === 0.074858 ? 'hy4-flash' : 'hy4')
+      && rHy.match.cost.input === want[0] && rHy.match.cost.output === want[1] && rHy.match.cost.cache_read === want[2],
+      name + ' 应按 Hy4 同族付费公价计价，不能无价或错配到别家: ' + JSON.stringify(rHy));
+  }
 
   const rGem = mr('gemini/gemini-3-pro-preview');
   assert(rGem && rGem.match.cost.input === 2 && rGem.match.cost.output === 12 && rGem.match.provider !== 'qihang-ai',
@@ -542,6 +555,55 @@ console.log('9. 测试页面插件 CSP 规范（magpie 页面沙盒）...');
     /applyToken/.test(app),
     'app.js 保存时必须带 applyToken：插件只应用一次，别的重载不重复写盘'
   );
+  // v2.1.26 的 Hy4 公价已经写进 models-data.js，但已打开的 Magpie 窗口仍显示未定价：
+  // syncLiveMagpieData 只重画了首次加载的 rawModels，从不重读被宿主改写的快照。
+  {
+    const syncAt = app.indexOf("  async function syncLiveMagpieData(");
+    const syncEnd = app.indexOf("  // 3. 模型分组逻辑", syncAt);
+    assert.ok(syncAt > 0 && syncEnd > syncAt, "app.js 应保留 syncLiveMagpieData");
+    const syncSrc = app.slice(syncAt, syncEnd);
+    assert.ok(
+      /await\s+reloadModelData\s*\(/.test(syncSrc) && /loadScript\(\s*"models-data\.js"/.test(app),
+      "手动/自动同步必须重新加载 models-data.js，不能只重画页面打开时的旧价格快照"
+    );
+    const probe = [
+      'const vm = require("node:vm");',
+      'const fs = require("node:fs");',
+      'const src = fs.readFileSync(' + JSON.stringify(path.join(pageDir, "app.js")) + ', "utf8");',
+      'const loadStart = src.indexOf("  function loadModelData() {");',
+      'const loadEnd = src.indexOf("\\n  }\\n", loadStart) + 4;',
+      'const reloadStart = src.indexOf("  async function reloadModelData(", loadEnd);',
+      'const reloadEnd = src.indexOf("\\n  }\\n", reloadStart) + 4;',
+      'if (loadStart < 0 || loadEnd < 4 || reloadStart < 0 || reloadEnd < 4) throw new Error("找不到模型快照加载函数");',
+      'const only = "let rawModels = [];\\n" + src.slice(loadStart, loadEnd) + "\\n" + src.slice(reloadStart, reloadEnd);',
+      'const ctx = {',
+      '  console,',
+      '  window: { __MAGPIE_MODELS_DATA__: [{ model: "workbuddy-ai/hy4free", isUnpriced: true }] },',
+      '  normalizeModelItem: (item) => ({ ...item }),',
+      '  calls: [],',
+      '  loadScript: async (name, timeout) => {',
+      '    ctx.calls.push([name, timeout]);',
+      '    ctx.window.__MAGPIE_MODELS_DATA__ = [{ model: "workbuddy-ai/hy4free", isUnpriced: false, currentPrice: "List: $0.898298/$2.694894" }];',
+      '    return true;',
+      '  }',
+      '};',
+      'vm.createContext(ctx);',
+      'vm.runInContext(only + "\\nthis.api = { loadModelData, reloadModelData, rows: () => rawModels };", ctx);',
+      'ctx.api.loadModelData();',
+      'const before = ctx.api.rows()[0].isUnpriced;',
+      '(async () => {',
+      '  const ok = await ctx.api.reloadModelData(8000);',
+      '  process.stdout.write(JSON.stringify({ ok, before, after: ctx.api.rows()[0], calls: ctx.calls }));',
+      '})().catch((e) => { console.error(e); process.exit(1); });'
+    ].join('\n');
+    const out = JSON.parse(execFileSync(process.execPath, ['-e', probe]).toString());
+    assert.strictEqual(out.ok, true, 'models-data.js 加载成功时 reloadModelData 应返回 true');
+    assert.strictEqual(out.before, true, '首次加载应复现旧快照的未定价状态');
+    assert.strictEqual(out.after.isUnpriced, false, '重新加载快照后 rawModels 必须换成宿主重算后的已定价行');
+    assert.strictEqual(out.after.currentPrice, "List: $0.898298/$2.694894", '重新加载后应保留宿主写入的公价');
+    assert.deepStrictEqual(out.calls, [["models-data.js", 8000]], '刷新应绕过缓存重新请求 models-data.js');
+    console.log('   ✓ 刷新同步会重读 models-data.js 并替换 rawModels（不再停在打开页面时的未定价快照）');
+  }
   const server = fs.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
   assert.ok(
     /function refusal\(req\)/.test(server) && /if \(denied\)/.test(server),
